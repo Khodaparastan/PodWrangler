@@ -2,7 +2,8 @@
 bin/
 dist/
 *.out
-
+wss
+demo.py
 # environment
 .env
 .env.*
