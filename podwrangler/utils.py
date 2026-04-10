@@ -6,7 +6,8 @@ import secrets
 
 from websockets import ClientConnection
 
-from .consts import ANSI_ESCAPE_RE, _RECV_MAX_BYTES
+from .consts import ANSI_ESCAPE_RE, _RECV_MAX_CHARS
+from .exceptions import PodConnectionError
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ async def _drain_idle(ws: ClientConnection, idle_timeout: float) -> str:
 async def _recv_until(
     ws: ClientConnection,
     sentinel: str,
-    max_bytes: int = _RECV_MAX_BYTES,
+    max_chars: int = _RECV_MAX_CHARS,
 ) -> str:
     chunks: list[str] = []
     total = 0
@@ -51,9 +52,10 @@ async def _recv_until(
         chunk = await _recv_frame(ws)
         chunks.append(chunk)
         total += len(chunk)
-        if total > max_bytes:
-            raise RuntimeError(
-                f"_recv_until exceeded {max_bytes}-byte limit before sentinel was found"
+        if total > max_chars:
+            raise PodConnectionError(
+                "<session>",
+                f"Response exceeded {max_chars}-char limit before sentinel was found",
             )
         raw_combined = "".join(chunks)
         if sentinel in raw_combined:
@@ -68,13 +70,16 @@ def _parse_command_output(
     output_part, _, remainder = raw.partition(out_sentinel)
     exit_part, _, _ = remainder.partition(exit_sentinel)
 
-    output = output_part.strip()
+    # Use rstrip("\n") rather than strip() to preserve intentional leading/
+    # trailing whitespace in command output (e.g. `echo "  hello  "`).
+    output = output_part.rstrip("\n")
 
     exit_code: int | None = None
     for line in exit_part.splitlines():
         stripped = line.strip()
-        # bash $? is always 0-255, but be defensive against negative codes
-        # from wrapper scripts by accepting an optional leading minus sign.
+        # bash $? is always 0-255; we also accept an optional leading minus sign
+        # for defensive compatibility with wrapper scripts that may emit negative
+        # codes (the comment previously contradicted the implementation).
         if stripped.lstrip("-").isdigit():
             exit_code = int(stripped)
             break

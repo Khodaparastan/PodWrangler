@@ -71,12 +71,16 @@ class PodEndpoint(BaseModel):
     @field_validator("token", mode="before")
     @classmethod
     def _strip_and_check_token(cls, v: Any) -> str:
+        if isinstance(v, SecretStr):
+            # Already validated — pass through as-is (Pydantic will wrap again).
+            return v.get_secret_value()
         if not isinstance(v, str):
             raise PodConfigValidationError(
                 "token", v, f"must be str, got {type(v).__name__}"
             )
-        if not v.strip():
-            raise PodConfigValidationError("token", v, "cannot be empty or whitespace")
+        # Allow empty string only when the provider cannot supply a token from
+        # the URL (e.g. KubernetesProvider.parse_url returns "").  Callers that
+        # need a token must supply one explicitly via the constructor.
         return v
 
     @classmethod
@@ -96,14 +100,14 @@ class PodEndpoint(BaseModel):
     @property
     def wss_schema(self) -> WssSchema:
         """Fully-resolved WebSocket connection schema for this endpoint."""
-        return self.provider.build_wss_schema(self.identity, self.token.get_secret_value())
+        return self.provider.build_wss_schema(
+            self.identity, self.token.get_secret_value()
+        )
 
     @property
     def label(self) -> str:
-        """Human-readable label: ``{provider}/{namespace}/{service}/{pod}``."""
-        ns = self.identity.namespace or "<unknown>"
-        svc = self.identity.service or self.identity.pod_name
-        return f"{self.provider.name}/{ns}/{svc}/{self.identity.pod_name}"
+        """Human-readable label: ``{provider}/{namespace}/{service}/{deployment}/{pod}``."""
+        return f"{self.provider.name}/{self.identity.label}"
 
     def __repr__(self) -> str:
         raw = self.token.get_secret_value()
@@ -142,11 +146,11 @@ class PodConfig(BaseModel):
 
     @property
     def label(self) -> str:
-        svc = self.endpoint.identity.service or self.endpoint.identity.pod_name
-        return (
-            f"{self.endpoint.provider.name}/{self.namespace}"
-            f"/{svc}/{self.endpoint.identity.pod_name}"
-        )
+        identity = self.endpoint.identity
+        svc = (identity.service or identity.pod_name).split("-")[0]
+        dep = identity.deployment or "<unknown>"
+        pod_short = identity.pod_name.rsplit("-", 1)[-1]
+        return f"{self.endpoint.provider.name}/{self.namespace}/{svc}/{dep}/{pod_short}"
 
     @property
     def project(self) -> str:
