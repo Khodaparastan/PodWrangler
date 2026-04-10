@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 from websockets import ClientConnection
 
 
@@ -21,6 +22,7 @@ class PodIdentity(BaseModel):
     pod_name: str
     namespace: str | None = None
     service: str | None = None  # logical service / deployment name
+    deployment: str | None = None  # ReplicaSet / StatefulSet hash segment
     container: str | None = None  # target container (multi-container pods)
     cluster: str | None = None  # cluster identifier / API server host
     cols: int | None = None  # terminal width hint (provider-specific, e.g. RunFlare)
@@ -28,8 +30,10 @@ class PodIdentity(BaseModel):
     @property
     def label(self) -> str:
         ns = self.namespace or "<unknown>"
-        svc = self.service or self.pod_name
-        return f"{ns}/{svc}/{self.pod_name}"
+        svc = (self.service or self.pod_name).split("-")[0]
+        dep = self.deployment or "<unknown>"
+        pod_short = self.pod_name.rsplit("-", 1)[-1]
+        return f"{ns}/{svc}/{dep}/{pod_short}"
 
 
 # ── Provider WebSocket connection schema ─────────────────────────────────────
@@ -56,10 +60,45 @@ class WssSchema(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
+    _TOKEN_RE: re.Pattern[str] = re.compile(r"(?<=[?&])token=[^&]*")
+
     url: str
     is_binary_framed: bool = False
     subprotocols: tuple[str, ...] = Field(default_factory=tuple)
     extra: dict[str, Any] = Field(default_factory=dict)
+
+    def _safe_url(self) -> str:
+        """Return the URL with ``token=<value>`` query parameter redacted."""
+        return self._TOKEN_RE.sub("token=***", self.url)
+
+    @model_serializer
+    def _redact_serializer(self) -> dict[str, Any]:
+        """Redact ``bearer_token`` and URL token from serialised output.
+
+        Prevents credential leakage when ``WssSchema`` is serialised for
+        logging, caching, or audit trails.
+        """
+        safe_extra = {
+            k: ("***" if k == "bearer_token" else v) for k, v in self.extra.items()
+        }
+        return {
+            "url": self._safe_url(),
+            "is_binary_framed": self.is_binary_framed,
+            "subprotocols": self.subprotocols,
+            "extra": safe_extra,
+        }
+
+    def __repr__(self) -> str:
+        # Redact ?token=... from URL and bearer_token from extra.
+        safe_extra = {
+            k: ("***" if k == "bearer_token" else v) for k, v in self.extra.items()
+        }
+        return (
+            f"WssSchema(url={self._safe_url()!r}, "
+            f"is_binary_framed={self.is_binary_framed!r}, "
+            f"subprotocols={self.subprotocols!r}, "
+            f"extra={safe_extra!r})"
+        )
 
 
 # ── Provider protocol ─────────────────────────────────────────────────────────
@@ -79,6 +118,12 @@ class ProviderSpec(Protocol):
     * Optionally, how to enumerate available pods via the provider's API.
 
     Implement this protocol (no inheritance required) to add a new provider.
+
+    .. note::
+        ``isinstance(x, ProviderSpec)`` only verifies that *x* has the
+        required attribute names — it does **not** check signatures or return
+        types.  This is a known limitation of ``@runtime_checkable`` protocols
+        in Python.
     """
 
     #: Short, stable identifier used in labels and logs (e.g. ``"runflare"``).

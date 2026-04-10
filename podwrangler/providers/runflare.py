@@ -25,18 +25,29 @@ from .base import PodIdentity, WssSchema
 logger = logging.getLogger(__name__)
 
 
-def _derive_service(pod_name: str) -> str:
+def _derive_service(pod_name: str) -> tuple[str, str | None]:
     """Strip the two trailing Kubernetes random suffixes from a pod name.
 
-    Example: ``transport-grm-deploy-5f9db84d4-7d4qx`` → ``transport-grm-deploy``
+    Example: ``transport-grm-deploy-5f9db84d4-7d4qx`` → (``transport-grm-deploy``, ``5f9db84d4``)
     Falls back to the full pod name when the name has fewer than 3 dash-separated
     parts (i.e. does not follow the standard ``{deployment}-{rs-hash}-{pod-hash}``
     pattern).
+
+    Returns:
+        (service, deployment_hash) — deployment_hash is None for non-standard names.
     """
     parts = pod_name.rsplit("-", 2)
-    service = parts[0] if len(parts) == 3 else pod_name
-    logger.debug("Derived service %r from pod name %r", service, pod_name)
-    return service
+    if len(parts) == 3:
+        service, deployment_hash = parts[0], parts[1]
+    else:
+        service, deployment_hash = pod_name, None
+    logger.debug(
+        "Derived service %r, deployment %r from pod name %r",
+        service,
+        deployment_hash,
+        pod_name,
+    )
+    return service, deployment_hash
 
 
 class RunFlareProvider:
@@ -136,9 +147,11 @@ class RunFlareProvider:
                     self.cols,
                 )
 
+        svc, dep = _derive_service(pod_name)
         identity = PodIdentity(
             pod_name=pod_name,
-            service=_derive_service(pod_name),
+            service=svc,
+            deployment=dep,
             cluster=service_id,  # RunFlare service_id stored here
             cols=cols,
         )
