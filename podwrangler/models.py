@@ -1,28 +1,32 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
-from typing import Self
-from urllib.parse import parse_qs, urlparse
+from typing import Annotated, Any, Self
 
-from .consts import DEFAULT_TERMINAL_COLS, RUNFLARE_WSS_RE
-from .exceptions import PodCommandError, PodURLParseError
-from .utils import (
-    _derive_service,
-    _validate_non_empty_string,
-    _validate_positive_int,
-)
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .exceptions import PodCommandError, PodConfigValidationError
+from .providers.base import PodIdentity, ProviderSpec, WssSchema
 
 logger = logging.getLogger(__name__)
 
+# ── Annotated types ──────────────────────────────────────────────────────────
 
-@dataclass(frozen=True, slots=True)
-class CommandResult:
+NonEmptyStr = Annotated[str, Field(min_length=1)]
+PositiveInt = Annotated[int, Field(gt=0)]
+
+
+# ── Models ───────────────────────────────────────────────────────────────────
+
+
+class CommandResult(BaseModel):
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
     command: str
     output: str
     exit_code: int | None
     pod_label: str
-    error: BaseException | None = field(default=None, compare=False)
+    error: BaseException | None = Field(default=None, exclude=True)
 
     @property
     def succeeded(self) -> bool:
@@ -33,11 +37,13 @@ class CommandResult:
         return not self.succeeded
 
     def raise_on_error(self) -> None:
+        if self.error is not None:
+            raise self.error
         if self.failed:
             raise PodCommandError(
                 self.pod_label,
                 self.command,
-                self.exit_code if self.exit_code is not None else -1,
+                self.exit_code,  # type: ignore[arg-type]
                 self.output,
             )
 
@@ -45,133 +51,109 @@ class CommandResult:
         return self.output
 
 
-@dataclass(frozen=True, slots=True)
-class PodEndpoint:
-    token: str
-    pod_name: str
-    service_id: int
-    service: str
-    cols: int = DEFAULT_TERMINAL_COLS
+class PodEndpoint(BaseModel):
+    """Provider-agnostic pod connection endpoint.
 
-    def __post_init__(self) -> None:
-        _validate_non_empty_string(self.token, "token")
-        _validate_non_empty_string(self.pod_name, "pod_name")
-        _validate_non_empty_string(self.service, "service")
-        _validate_positive_int(self.service_id, "service_id")
-        _validate_positive_int(self.cols, "cols")
+    Pairs a canonical ``PodIdentity`` with a ``ProviderSpec`` and an auth
+    token.  All provider-specific details (URL schema, cols, service_id, …)
+    are encapsulated inside the provider; ``PodEndpoint`` itself stays clean.
+
+    The ``wss_schema`` property is computed on demand by delegating to
+    ``provider.build_wss_schema``.
+    """
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
+    identity: PodIdentity
+    provider: ProviderSpec
+    token: NonEmptyStr
+
+    @field_validator("token", mode="before")
+    @classmethod
+    def _strip_and_check_token(cls, v: Any) -> str:
+        if not isinstance(v, str):
+            raise PodConfigValidationError(
+                "token", v, f"must be str, got {type(v).__name__}"
+            )
+        if not v.strip():
+            raise PodConfigValidationError("token", v, "cannot be empty or whitespace")
+        return v
 
     @classmethod
-    def from_url(cls, wss_url: str) -> Self:
-        if not isinstance(wss_url, str) or not wss_url.startswith("wss://"):
-            raise PodURLParseError(
-                str(wss_url), "URL must be a str starting with 'wss://'"
-            )
+    def from_url(cls, url: str, provider: ProviderSpec) -> Self:
+        """Parse *url* using *provider* and return a ``PodEndpoint``.
 
-        try:
-            parsed = urlparse(wss_url)
-        except ValueError as exc:
-            raise PodURLParseError(wss_url, f"Invalid URL: {exc}") from exc
+        Args:
+            url:      Provider-specific WebSocket URL.
+            provider: The ``ProviderSpec`` instance that owns this URL schema.
 
-        path_match = RUNFLARE_WSS_RE.match(
-            f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-        )
-        if not path_match:
-            raise PodURLParseError(
-                wss_url,
-                "Path must match wss://stream.runflare.com/exec/{service_id}/",
-            )
-        service_id = int(path_match.group(1))
-
-        qp = parse_qs(parsed.query)
-
-        def _require(key: str) -> str:
-            if not (values := qp.get(key)):
-                raise PodURLParseError(
-                    wss_url, f"Missing required query parameter: {key!r}"
-                )
-            return values[0]
-
-        token = _require("token")
-        pod_name = _require("pod")
-
-        cols_raw = qp.get("cols", [None])[0]
-        cols = DEFAULT_TERMINAL_COLS
-        if cols_raw is not None:
-            try:
-                cols = int(cols_raw)
-            except ValueError:
-                logger.warning(
-                    "Invalid cols=%r in URL, using default %d",
-                    cols_raw,
-                    DEFAULT_TERMINAL_COLS,
-                )
-
-        return cls(
-            token=token,
-            pod_name=pod_name,
-            service_id=service_id,
-            service=_derive_service(pod_name),
-            cols=cols,
-        )
+        Raises:
+            PodURLParseError: if the URL cannot be parsed by *provider*.
+        """
+        identity, token = provider.parse_url(url)
+        return cls(identity=identity, provider=provider, token=token)
 
     @property
-    def wss_url(self) -> str:
-        return (
-            f"wss://stream.runflare.com/exec/{self.service_id}/"
-            f"?token={self.token}&cols={self.cols}&pod={self.pod_name}"
-        )
+    def wss_schema(self) -> WssSchema:
+        """Fully-resolved WebSocket connection schema for this endpoint."""
+        return self.provider.build_wss_schema(self.identity, self.token)
 
     @property
     def label(self) -> str:
-        return f"{self.service_id}/{self.service}/{self.pod_name}"
+        """Human-readable label: ``{provider}/{namespace}/{service}/{pod}``."""
+        ns = self.identity.namespace or "<unknown>"
+        svc = self.identity.service or self.identity.pod_name
+        return f"{self.provider.name}/{ns}/{svc}/{self.identity.pod_name}"
 
     def __repr__(self) -> str:
         token_preview = f"{self.token[:8]}…" if len(self.token) > 8 else "***"
         return (
             f"PodEndpoint(label={self.label!r}, "
-            f"service_id={self.service_id}, "
+            f"provider={self.provider.name!r}, "
             f"token={token_preview!r})"
         )
 
 
-@dataclass(frozen=True, slots=True)
-class PodConfig:
+class PodConfig(BaseModel):
+    """Resolved pod configuration: endpoint + confirmed namespace.
+
+    Built lazily by ``PodSession`` once the namespace has been detected or
+    supplied by the caller.
+    """
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
     endpoint: PodEndpoint
-    namespace: str
+    namespace: NonEmptyStr
 
-    def __post_init__(self) -> None:
-        _validate_non_empty_string(self.namespace, "namespace")
-
-    @property
-    def token(self) -> str:
-        return self.endpoint.token
-
-    @property
-    def pod_name(self) -> str:
-        return self.endpoint.pod_name
-
-    @property
-    def service_id(self) -> int:
-        return self.endpoint.service_id
-
-    @property
-    def service(self) -> str:
-        return self.endpoint.service
-
-    @property
-    def cols(self) -> int:
-        return self.endpoint.cols
-
-    @property
-    def wss_url(self) -> str:
-        return self.endpoint.wss_url
+    @field_validator("namespace", mode="before")
+    @classmethod
+    def _check_namespace(cls, v: Any) -> str:
+        if not isinstance(v, str):
+            raise PodConfigValidationError(
+                "namespace", v, f"must be str, got {type(v).__name__}"
+            )
+        if not v.strip():
+            raise PodConfigValidationError(
+                "namespace", v, "cannot be empty or whitespace"
+            )
+        return v
 
     @property
     def label(self) -> str:
-        return f"{self.namespace}/{self.endpoint.service}/{self.endpoint.pod_name}"
+        svc = self.endpoint.identity.service or self.endpoint.identity.pod_name
+        return (
+            f"{self.endpoint.provider.name}/{self.namespace}"
+            f"/{svc}/{self.endpoint.identity.pod_name}"
+        )
 
     @property
     def project(self) -> str:
+        """Alias for ``namespace``.
+
+        Some providers (e.g. RunFlare) use 'project' as a synonym for the
+        Kubernetes namespace in their UI and API surface.
+        """
         return self.namespace
 
     def __repr__(self) -> str:
@@ -180,6 +162,6 @@ class PodConfig:
         )
         return (
             f"PodConfig(label={self.label!r}, "
-            f"service_id={self.service_id}, "
+            f"provider={self.endpoint.provider.name!r}, "
             f"token={token_preview!r})"
         )
