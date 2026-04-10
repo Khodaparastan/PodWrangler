@@ -40,7 +40,7 @@ class PodCommandError(PodClientError):
     """Raised when a command exits with a non-zero status."""
 
     def __init__(
-        self, pod_label: str, command: str, exit_code: int, output: str
+        self, pod_label: str, command: str, exit_code: int | None, output: str
     ) -> None:
         self.pod_label = pod_label
         self.command = command
@@ -72,7 +72,7 @@ class PodConfigValidationError(PodClientError):
 
 
 class PodURLParseError(PodClientError):
-    """Raised when a RunFlare WebSocket URL cannot be parsed."""
+    """Raised when a provider WebSocket URL cannot be parsed."""
 
     def __init__(self, url: str, reason: str) -> None:
         self.url = url

@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re as _re
 import sys
 from collections.abc import Sequence
-from typing import Self
+from typing import Any, Self
 
 from websockets import ClientConnection, WebSocketException
 from websockets.asyncio.client import connect as ws_connect
@@ -150,10 +151,13 @@ class PodSession:
 
         # Resolve the WSS schema once per connect attempt.
         schema = self.endpoint.wss_schema
-        self._log.info("Connecting to %s", schema.url)
+        # Redact any token query-parameter from the logged URL to avoid
+        # credential leakage in log files (e.g. RunFlare ?token=…).
+        _safe_url = _re.sub(r"([?&]token=)[^&]+", r"\1***", schema.url)
+        self._log.info("Connecting to %s", _safe_url)
 
         # Build ws_connect kwargs — pass sub-protocols if the provider needs them.
-        ws_kwargs: dict = {}
+        ws_kwargs: dict[str, Any] = {}
         if schema.subprotocols:
             ws_kwargs["subprotocols"] = list(schema.subprotocols)
         # K8s Bearer token goes in the Authorization header, not the URL.
@@ -197,6 +201,9 @@ class PodSession:
             self._ws = None
             self._ws_ctx = None
             self._wss_schema = None
+            # Reset namespace to the caller-supplied override so that a stale
+            # detected value is never visible on a CLOSED session (issue 5.2).
+            self._namespace = self._namespace_override
 
             if isinstance(exc, NamespaceDetectionError):
                 raise
@@ -244,6 +251,7 @@ class PodSession:
                 self._ws_ctx = None
                 self._wss_schema = None
 
+        self._reconnect_count = 0
         self._state = ConnectionState.CLOSED
         self._log.info("Connection closed")
 
@@ -270,8 +278,13 @@ class PodSession:
         if self._reconnect_count > 0:
             await asyncio.sleep(RECONNECT_BACKOFF_BASE**self._reconnect_count)
 
-        self._reconnect_count += 1
-        await self._connect_locked()
+        # Increment *after* a failed attempt so the count reflects actual
+        # network calls made, not calls attempted (fixes off-by-one, issue 2.5).
+        try:
+            await self._connect_locked()
+        except Exception:
+            self._reconnect_count += 1
+            raise
 
     # ── Command execution ─────────────────────────────────────────────────────
 
@@ -318,7 +331,9 @@ class PodSession:
 
         try:
             async with asyncio.timeout(timeout):
-                await self._ws.send(wrapped)
+                await self._ws.send(
+                    wrapped
+                )  # send-side timeout covered by outer asyncio.timeout
                 raw = await _recv_until(self._ws, exit_sentinel)
 
         except TimeoutError as exc:
@@ -349,6 +364,29 @@ class PodSession:
         check: bool = False,
         stop_on_error: bool = False,
     ) -> list[CommandResult]:
+        """Run *commands* sequentially, returning one ``CommandResult`` per command.
+
+        .. note::
+            **Non-atomic**: the lock is acquired per command, not for the whole
+            batch.  Between commands another coroutine may acquire the lock and
+            run its own command, interleaving with this sequence.  Because the
+            remote shell is stateful (working directory, environment variables),
+            callers must not rely on isolation between commands in a batch when
+            concurrent ``run()`` calls are possible.
+
+        Args:
+            commands:      Ordered sequence of shell commands to execute.
+            timeout_each:  Per-command timeout in seconds.
+            check:         If ``True``, raise ``PodCommandError`` on the first
+                           non-zero exit code (takes priority over
+                           *stop_on_error*).
+            stop_on_error: If ``True``, re-raise the first ``PodClientError``
+                           and abort the batch.  If ``False`` (default), errors
+                           are captured into ``CommandResult.error`` and
+                           execution continues.  When *check* is also ``True``
+                           a non-zero exit raises immediately regardless of this
+                           flag.
+        """
         results: list[CommandResult] = []
         total = len(commands)
 
