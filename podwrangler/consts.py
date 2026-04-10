@@ -16,3 +16,4 @@ DEFAULT_COMMAND_TIMEOUT: Final[float] = 30.0
 MAX_RECONNECT_ATTEMPTS: Final[int] = 3
 RECONNECT_BACKOFF_BASE: Final[float] = 2.0
 _BANNER_IDLE_TIMEOUT: Final[float] = 0.5
+_RECV_MAX_BYTES: Final[int] = 10 * 1024 * 1024  # 10 MiB per-response buffer cap

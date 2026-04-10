@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Annotated, Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from .exceptions import PodCommandError, PodConfigValidationError
 from .providers.base import PodIdentity, ProviderSpec, WssSchema
@@ -66,7 +66,7 @@ class PodEndpoint(BaseModel):
 
     identity: PodIdentity
     provider: ProviderSpec
-    token: NonEmptyStr
+    token: SecretStr
 
     @field_validator("token", mode="before")
     @classmethod
@@ -96,7 +96,7 @@ class PodEndpoint(BaseModel):
     @property
     def wss_schema(self) -> WssSchema:
         """Fully-resolved WebSocket connection schema for this endpoint."""
-        return self.provider.build_wss_schema(self.identity, self.token)
+        return self.provider.build_wss_schema(self.identity, self.token.get_secret_value())
 
     @property
     def label(self) -> str:
@@ -106,7 +106,8 @@ class PodEndpoint(BaseModel):
         return f"{self.provider.name}/{ns}/{svc}/{self.identity.pod_name}"
 
     def __repr__(self) -> str:
-        token_preview = f"{self.token[:8]}…" if len(self.token) > 8 else "***"
+        raw = self.token.get_secret_value()
+        token_preview = f"{raw[:8]}…" if len(raw) > 8 else "***"
         return (
             f"PodEndpoint(label={self.label!r}, "
             f"provider={self.provider.name!r}, "
@@ -157,9 +158,8 @@ class PodConfig(BaseModel):
         return self.namespace
 
     def __repr__(self) -> str:
-        token_preview = (
-            f"{self.endpoint.token[:8]}…" if len(self.endpoint.token) > 8 else "***"
-        )
+        raw = self.endpoint.token.get_secret_value()
+        token_preview = f"{raw[:8]}…" if len(raw) > 8 else "***"
         return (
             f"PodConfig(label={self.label!r}, "
             f"provider={self.endpoint.provider.name!r}, "

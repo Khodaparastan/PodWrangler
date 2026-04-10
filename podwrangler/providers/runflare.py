@@ -67,21 +67,25 @@ class RunFlareProvider:
         the RunFlare numeric service identifier) or passed via a subclass.
         Callers that construct a ``PodIdentity`` from ``parse_url`` will
         always have ``cluster`` set to the string form of the service ID.
+
+        The terminal width is taken from ``identity.cols`` when set (populated
+        by ``parse_url`` from the original URL), falling back to ``self.cols``.
         """
         service_id = identity.cluster  # RunFlare stores service_id in cluster
         if service_id is None:
             raise ValueError(
                 "RunFlareProvider requires identity.cluster to hold the service_id"
             )
+        cols = identity.cols if identity.cols is not None else self.cols
         url = (
             f"wss://stream.runflare.com/exec/{service_id}/"
-            f"?token={token}&cols={self.cols}&pod={identity.pod_name}"
+            f"?token={token}&cols={cols}&pod={identity.pod_name}"
         )
         return WssSchema(
             url=url,
             is_binary_framed=False,
             subprotocols=(),
-            extra={"service_id": service_id, "cols": self.cols},
+            extra={"service_id": service_id, "cols": cols},
         )
 
     def parse_url(self, url: str) -> tuple[PodIdentity, str]:
@@ -121,20 +125,22 @@ class RunFlareProvider:
         pod_name = _require("pod")
 
         cols_raw = qp.get("cols", [None])[0]
+        cols = self.cols
         if cols_raw is not None:
             try:
-                self.cols = int(cols_raw)
+                cols = int(cols_raw)
             except ValueError:
                 logger.warning(
                     "Invalid cols=%r in URL, using default %d",
                     cols_raw,
-                    DEFAULT_TERMINAL_COLS,
+                    self.cols,
                 )
 
         identity = PodIdentity(
             pod_name=pod_name,
             service=_derive_service(pod_name),
             cluster=service_id,  # RunFlare service_id stored here
+            cols=cols,
         )
         return identity, token
 

@@ -23,6 +23,7 @@ class PodIdentity(BaseModel):
     service: str | None = None  # logical service / deployment name
     container: str | None = None  # target container (multi-container pods)
     cluster: str | None = None  # cluster identifier / API server host
+    cols: int | None = None  # terminal width hint (provider-specific, e.g. RunFlare)
 
     @property
     def label(self) -> str:

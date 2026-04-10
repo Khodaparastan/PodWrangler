@@ -95,8 +95,6 @@ class KubernetesProvider:
             "stderr": "true",
             "tty": "true",
         }
-        for cmd_part in self.shell_cmd:
-            params.setdefault("command", cmd_part)  # first part only via setdefault
         # Build multi-value command params properly
         cmd_pairs = [("command", part) for part in self.shell_cmd]
         other_pairs = [(k, v) for k, v in params.items() if k != "command"]
