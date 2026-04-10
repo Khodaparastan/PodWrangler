@@ -8,9 +8,18 @@ authors = [
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "websockets (>=16.0,<17.0)",
+    "pydantic (>=2.10,<3.0)"
 ]
 
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
+
+[dependency-groups]
+dev = [
+    "ruff (>=0.15.10,<0.16.0)",
+    "ty (>=0.0.29,<0.0.30)",
+    "mypy (>=1.20.0,<2.0.0)"
+]
