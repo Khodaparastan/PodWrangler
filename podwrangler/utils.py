@@ -6,7 +6,7 @@ import secrets
 
 from websockets import ClientConnection
 
-from .consts import ANSI_ESCAPE_RE
+from .consts import ANSI_ESCAPE_RE, _RECV_MAX_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +40,21 @@ async def _drain_idle(ws: ClientConnection, idle_timeout: float) -> str:
     return _clean("".join(chunks))
 
 
-async def _recv_until(ws: ClientConnection, sentinel: str) -> str:
+async def _recv_until(
+    ws: ClientConnection,
+    sentinel: str,
+    max_bytes: int = _RECV_MAX_BYTES,
+) -> str:
     chunks: list[str] = []
+    total = 0
     while True:
-        chunks.append(await _recv_frame(ws))
+        chunk = await _recv_frame(ws)
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise RuntimeError(
+                f"_recv_until exceeded {max_bytes}-byte limit before sentinel was found"
+            )
         raw_combined = "".join(chunks)
         if sentinel in raw_combined:
             return _clean(raw_combined)

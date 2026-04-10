@@ -352,11 +352,10 @@ class PodSession:
         results: list[CommandResult] = []
         total = len(commands)
 
-        async with self._lock:
-            await self._ensure_connected_locked()
-            pod_label = self.config.label if self.config else self.endpoint.label
-
-            for idx, cmd in enumerate(commands, 1):
+        for idx, cmd in enumerate(commands, 1):
+            async with self._lock:
+                await self._ensure_connected_locked()
+                pod_label = self.config.label if self.config else self.endpoint.label
                 self._log.debug("run_many [%d/%d]: %r", idx, total, cmd)
                 try:
                     result = await self._run_locked(
@@ -380,7 +379,7 @@ class PodSession:
                         pod_label=pod_label,
                         error=exc,
                     )
-                results.append(result)
+            results.append(result)
 
         return results
 
