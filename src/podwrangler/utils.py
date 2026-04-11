@@ -70,9 +70,9 @@ def _parse_command_output(
     output_part, _, remainder = raw.partition(out_sentinel)
     exit_part, _, _ = remainder.partition(exit_sentinel)
 
-    # Use rstrip("\n") rather than strip() to preserve intentional leading/
-    # trailing whitespace in command output (e.g. `echo "  hello  "`).
-    output = output_part.rstrip("\n")
+    # Strip surrounding newlines (leading blank lines from shell prompt echo,
+    # trailing newlines from command output) while preserving spaces.
+    output = output_part.strip("\n")
 
     exit_code: int | None = None
     for line in exit_part.splitlines():

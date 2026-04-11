@@ -95,6 +95,7 @@ class PodRegistry:
         namespace: str | None = None,
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         auto_reconnect: bool = False,
+        insecure: bool = False,
     ) -> PodSession:
         """Create a fresh ``PodSession`` for the endpoint registered as *alias*.
 
@@ -105,6 +106,7 @@ class PodRegistry:
             namespace=namespace,
             connect_timeout=connect_timeout,
             auto_reconnect=auto_reconnect,
+            insecure=insecure,
         )
 
     # ── Pod discovery ─────────────────────────────────────────────────────────

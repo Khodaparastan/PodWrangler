@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import re as _re
+import ssl
 import sys
 from collections.abc import Sequence
 from typing import Any, Self
@@ -54,6 +56,7 @@ class PodSession:
         "endpoint",
         "connect_timeout",
         "auto_reconnect",
+        "insecure",
         "_namespace_override",
         "_namespace",
         "_ws",
@@ -72,10 +75,12 @@ class PodSession:
         namespace: str | None = None,
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         auto_reconnect: bool = False,
+        insecure: bool = False,
     ) -> None:
         self.endpoint = endpoint
         self.connect_timeout = connect_timeout
         self.auto_reconnect = auto_reconnect
+        self.insecure = insecure
 
         self._namespace_override: str | None = namespace
         self._namespace: str | None = namespace
@@ -103,6 +108,7 @@ class PodSession:
         namespace: str | None = None,
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         auto_reconnect: bool = False,
+        insecure: bool = False,
     ) -> Self:
         """Construct a ``PodSession`` by parsing *url* with *provider*.
 
@@ -112,12 +118,14 @@ class PodSession:
             auto_reconnect: Whether to automatically reconnect on disconnect.
             connect_timeout: Timeout for initial connection attempt.
             namespace: Namespace override for the session.
+            insecure: Skip TLS certificate verification.
         """
         return cls(
             PodEndpoint.from_url(url, provider),
             namespace=namespace,
             connect_timeout=connect_timeout,
             auto_reconnect=auto_reconnect,
+            insecure=insecure,
         )
 
     # ── Properties ────────────────────────────────────────────────────────────
@@ -167,6 +175,12 @@ class PodSession:
         bearer = schema.extra.get("bearer_token")
         if bearer:
             ws_kwargs.setdefault("additional_headers", {})["Authorization"] = f"Bearer {bearer}"
+
+        if self.insecure and schema.url.startswith("wss"):
+            _ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            _ssl_ctx.check_hostname = False
+            _ssl_ctx.verify_mode = ssl.CERT_NONE
+            ws_kwargs["ssl"] = _ssl_ctx
 
         ws_ctx = ws_connect(schema.url, **ws_kwargs)
         ws: ClientConnection | None = None
