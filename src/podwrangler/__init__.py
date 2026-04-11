@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+__version__ = "0.1.0"
+
 from .enums import ConnectionState
 from .exceptions import (
     NamespaceDetectionError,
@@ -15,9 +17,9 @@ from .exceptions import (
 from .models import CommandResult, PodConfig, PodEndpoint
 from .providers import (
     KubernetesProvider,
+    PlainTTYProvider,
     PodIdentity,
     ProviderSpec,
-    RunFlareProvider,
     WssSchema,
 )
 from .registry import PodRegistry
@@ -39,7 +41,7 @@ __all__ = [
     "WssSchema",
     "ProviderSpec",
     # Built-in providers
-    "RunFlareProvider",
+    "PlainTTYProvider",
     "KubernetesProvider",
     # Enums
     "ConnectionState",
