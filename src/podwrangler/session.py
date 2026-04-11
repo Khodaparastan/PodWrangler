@@ -44,7 +44,7 @@ class PodSession:
 
     Usage::
 
-        provider = RunFlareProvider()
+        provider = PlainTTYProvider()
         endpoint = PodEndpoint.from_url(wss_url, provider)
         async with PodSession(endpoint) as s:
             result = await s.run("ls -la")
@@ -109,6 +109,9 @@ class PodSession:
         Args:
             url:      Provider-specific WebSocket URL.
             provider: The ``ProviderSpec`` that owns this URL schema.
+            auto_reconnect: Whether to automatically reconnect on disconnect.
+            connect_timeout: Timeout for initial connection attempt.
+            namespace: Namespace override for the session.
         """
         return cls(
             PodEndpoint.from_url(url, provider),
@@ -152,7 +155,7 @@ class PodSession:
         # Resolve the WSS schema once per connect attempt.
         schema = self.endpoint.wss_schema
         # Redact any token query-parameter from the logged URL to avoid
-        # credential leakage in log files (e.g. RunFlare ?token=…).
+        # credential leakage in log files (e.g. PlainTTY ?token=…).
         _safe_url = _re.sub(r"([?&]token=)[^&]+", r"\1***", schema.url)
         self._log.info("Connecting to %s", _safe_url)
 
@@ -163,9 +166,7 @@ class PodSession:
         # K8s Bearer token goes in the Authorization header, not the URL.
         bearer = schema.extra.get("bearer_token")
         if bearer:
-            ws_kwargs.setdefault("additional_headers", {})["Authorization"] = (
-                f"Bearer {bearer}"
-            )
+            ws_kwargs.setdefault("additional_headers", {})["Authorization"] = f"Bearer {bearer}"
 
         ws_ctx = ws_connect(schema.url, **ws_kwargs)
         ws: ClientConnection | None = None
@@ -183,9 +184,7 @@ class PodSession:
                     namespace: str = self._namespace_override
                     self._log.debug("Using supplied namespace %r", namespace)
                 else:
-                    namespace = await provider.detect_namespace(
-                        ws, self.endpoint.identity, schema
-                    )
+                    namespace = await provider.detect_namespace(ws, self.endpoint.identity, schema)
 
         except BaseException as exc:
             if ws is not None:
@@ -213,9 +212,7 @@ class PodSession:
                     f"Connection timed out after {self.connect_timeout}s",
                 ) from exc
             if isinstance(exc, (OSError, WebSocketException)):
-                raise PodConnectionError(
-                    self.endpoint.label, f"Network error: {exc}"
-                ) from exc
+                raise PodConnectionError(self.endpoint.label, f"Network error: {exc}") from exc
             raise
 
         self._ws = ws
@@ -271,9 +268,7 @@ class PodSession:
             )
 
         attempt = self._reconnect_count + 1
-        self._log.warning(
-            "Reconnecting (attempt %d/%d)…", attempt, MAX_RECONNECT_ATTEMPTS
-        )
+        self._log.warning("Reconnecting (attempt %d/%d)…", attempt, MAX_RECONNECT_ATTEMPTS)
 
         if self._reconnect_count > 0:
             await asyncio.sleep(RECONNECT_BACKOFF_BASE**self._reconnect_count)
@@ -323,17 +318,13 @@ class PodSession:
             raise PodNotConnectedError(self.endpoint.label)
 
         out_sentinel, exit_sentinel = _make_sentinels()
-        wrapped = (
-            f"{command} 2>&1\necho '{out_sentinel}'\necho $?\necho '{exit_sentinel}'\n"
-        )
+        wrapped = f"{command} 2>&1\necho '{out_sentinel}'\necho $?\necho '{exit_sentinel}'\n"
 
         self._log.debug("run: %r", command)
 
         try:
             async with asyncio.timeout(timeout):
-                await self._ws.send(
-                    wrapped
-                )  # send-side timeout covered by outer asyncio.timeout
+                await self._ws.send(wrapped)  # send-side timeout covered by outer asyncio.timeout
                 raw = await _recv_until(self._ws, exit_sentinel)
 
         except TimeoutError as exc:
@@ -407,9 +398,7 @@ class PodSession:
                             total,
                         )
                         raise
-                    self._log.error(
-                        "run_many [%d/%d] failed (captured): %s", idx, total, exc
-                    )
+                    self._log.error("run_many [%d/%d] failed (captured): %s", idx, total, exc)
                     result = CommandResult(
                         command=cmd,
                         output=f"[captured error] {exc}",

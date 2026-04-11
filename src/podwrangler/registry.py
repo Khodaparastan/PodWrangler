@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from pydantic import SecretStr
+
 from .consts import DEFAULT_CONNECT_TIMEOUT
 from .exceptions import PodNotFoundError
 from .models import PodEndpoint
@@ -78,17 +80,11 @@ class PodRegistry:
 
     def get_by_service(self, service: str) -> dict[str, PodEndpoint]:
         """Return all endpoints whose identity service matches *service*."""
-        return {
-            a: ep for a, ep in self._endpoints.items() if ep.identity.service == service
-        }
+        return {a: ep for a, ep in self._endpoints.items() if ep.identity.service == service}
 
     def get_by_provider(self, provider_name: str) -> dict[str, PodEndpoint]:
         """Return all endpoints belonging to the named provider."""
-        return {
-            a: ep
-            for a, ep in self._endpoints.items()
-            if ep.provider.name == provider_name
-        }
+        return {a: ep for a, ep in self._endpoints.items() if ep.provider.name == provider_name}
 
     # ── Session factory ───────────────────────────────────────────────────────
 
@@ -130,7 +126,7 @@ class PodRegistry:
         identities = await provider.list_pods(token, **kwargs)
         for identity in identities:
             alias = f"{provider.name}/{identity.pod_name}"
-            endpoint = PodEndpoint(identity=identity, provider=provider, token=token)
+            endpoint = PodEndpoint(identity=identity, provider=provider, token=SecretStr(token))
             self.register(alias, endpoint)
         logger.info(
             "Discovered and registered %d pod(s) from provider %r",
@@ -148,11 +144,7 @@ class PodRegistry:
     @property
     def services(self) -> list[str]:
         return sorted(
-            {
-                ep.identity.service
-                for ep in self._endpoints.values()
-                if ep.identity.service
-            }
+            {ep.identity.service for ep in self._endpoints.values() if ep.identity.service}
         )
 
     @property
