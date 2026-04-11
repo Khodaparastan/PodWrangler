@@ -6,7 +6,7 @@ import secrets
 
 from websockets import ClientConnection
 
-from .consts import ANSI_ESCAPE_RE, _RECV_MAX_CHARS
+from .consts import _RECV_MAX_CHARS, ANSI_ESCAPE_RE
 from .exceptions import PodConnectionError
 
 logger = logging.getLogger(__name__)

@@ -75,9 +75,7 @@ class PodEndpoint(BaseModel):
             # Already validated — pass through as-is (Pydantic will wrap again).
             return v.get_secret_value()
         if not isinstance(v, str):
-            raise PodConfigValidationError(
-                "token", v, f"must be str, got {type(v).__name__}"
-            )
+            raise PodConfigValidationError("token", v, f"must be str, got {type(v).__name__}")
         # Allow empty string only when the provider cannot supply a token from
         # the URL (e.g. KubernetesProvider.parse_url returns "").  Callers that
         # need a token must supply one explicitly via the constructor.
@@ -95,14 +93,12 @@ class PodEndpoint(BaseModel):
             PodURLParseError: if the URL cannot be parsed by *provider*.
         """
         identity, token = provider.parse_url(url)
-        return cls(identity=identity, provider=provider, token=token)
+        return cls(identity=identity, provider=provider, token=SecretStr(token))
 
     @property
     def wss_schema(self) -> WssSchema:
         """Fully-resolved WebSocket connection schema for this endpoint."""
-        return self.provider.build_wss_schema(
-            self.identity, self.token.get_secret_value()
-        )
+        return self.provider.build_wss_schema(self.identity, self.token.get_secret_value())
 
     @property
     def label(self) -> str:
@@ -135,13 +131,9 @@ class PodConfig(BaseModel):
     @classmethod
     def _check_namespace(cls, v: Any) -> str:
         if not isinstance(v, str):
-            raise PodConfigValidationError(
-                "namespace", v, f"must be str, got {type(v).__name__}"
-            )
+            raise PodConfigValidationError("namespace", v, f"must be str, got {type(v).__name__}")
         if not v.strip():
-            raise PodConfigValidationError(
-                "namespace", v, "cannot be empty or whitespace"
-            )
+            raise PodConfigValidationError("namespace", v, "cannot be empty or whitespace")
         return v
 
     @property
@@ -156,7 +148,7 @@ class PodConfig(BaseModel):
     def project(self) -> str:
         """Alias for ``namespace``.
 
-        Some providers (e.g. RunFlare) use 'project' as a synonym for the
+        Some providers (e.g. PlainTTY) use 'project' as a synonym for the
         Kubernetes namespace in their UI and API surface.
         """
         return self.namespace
