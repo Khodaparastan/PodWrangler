@@ -11,7 +11,7 @@ from ..consts import (
     _BANNER_IDLE_TIMEOUT,
     DEFAULT_TERMINAL_COLS,
     K8S_NAMESPACE_FILE,
-    RUNFLARE_WSS_RE,
+    PLAINTTY_WSS_RE,
 )
 from ..exceptions import NamespaceDetectionError, PodURLParseError
 from ..utils import (
@@ -50,13 +50,13 @@ def _derive_service(pod_name: str) -> tuple[str, str | None]:
     return service, deployment_hash
 
 
-class RunFlareProvider:
-    """Provider implementation for the RunFlare WebSocket streaming service.
+class PlainTTYProvider:
+    """Provider implementation for the PlainTTY WebSocket streaming service.
 
-    RunFlare exposes Kubernetes pod shells as plain-text PTY streams over
-    WebSocket at ``wss://stream.runflare.com/exec/{service_id}/``.
+    PlainTTY exposes Kubernetes pod shells as plain-text PTY streams over
+    WebSocket at ``wss://k8s.provider.com/exec/{service_id}/``.
 
-    The terminal width (``cols``) is part of RunFlare's WSS URL schema and
+    The terminal width (``cols``) is part of PlainTTY's WSS URL schema and
     is therefore owned by this provider, not by the generic ``PodEndpoint``.
 
     Args:
@@ -64,7 +64,7 @@ class RunFlareProvider:
               Defaults to ``DEFAULT_TERMINAL_COLS`` (220).
     """
 
-    name: str = "runflare"
+    name: str = "plaintty"
 
     def __init__(self, cols: int = DEFAULT_TERMINAL_COLS) -> None:
         self.cols = cols
@@ -72,24 +72,22 @@ class RunFlareProvider:
     # ── URL / schema ──────────────────────────────────────────────────────────
 
     def build_wss_schema(self, identity: PodIdentity, token: str) -> WssSchema:
-        """Build the RunFlare WSS URL and schema for *identity* + *token*.
+        """Build the PlainTTY WSS URL and schema for *identity* + *token*.
 
         The ``service_id`` must be present in ``identity.cluster`` (used as
-        the RunFlare numeric service identifier) or passed via a subclass.
+        the PlainTTY numeric service identifier) or passed via a subclass.
         Callers that construct a ``PodIdentity`` from ``parse_url`` will
         always have ``cluster`` set to the string form of the service ID.
 
         The terminal width is taken from ``identity.cols`` when set (populated
         by ``parse_url`` from the original URL), falling back to ``self.cols``.
         """
-        service_id = identity.cluster  # RunFlare stores service_id in cluster
+        service_id = identity.cluster  # PlainTTY stores service_id in cluster
         if service_id is None:
-            raise ValueError(
-                "RunFlareProvider requires identity.cluster to hold the service_id"
-            )
+            raise ValueError("PlainTTYProvider requires identity.cluster to hold the service_id")
         cols = identity.cols if identity.cols is not None else self.cols
         url = (
-            f"wss://stream.runflare.com/exec/{service_id}/"
+            f"wss://k8s.provider.com/exec/{service_id}/"
             f"?token={token}&cols={cols}&pod={identity.pod_name}"
         )
         return WssSchema(
@@ -100,10 +98,10 @@ class RunFlareProvider:
         )
 
     def parse_url(self, url: str) -> tuple[PodIdentity, str]:
-        """Parse a RunFlare WSS URL into ``(PodIdentity, token)``.
+        """Parse a PlainTTY WSS URL into ``(PodIdentity, token)``.
 
         Raises:
-            PodURLParseError: if the URL does not match the RunFlare schema.
+            PodURLParseError: if the URL does not match the PlainTTY schema.
         """
         if not isinstance(url, str) or not url.startswith("wss://"):
             raise PodURLParseError(str(url), "URL must be a str starting with 'wss://'")
@@ -113,13 +111,11 @@ class RunFlareProvider:
         except ValueError as exc:
             raise PodURLParseError(url, f"Invalid URL: {exc}") from exc
 
-        path_match = RUNFLARE_WSS_RE.match(
-            f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-        )
+        path_match = PLAINTTY_WSS_RE.match(f"{parsed.scheme}://{parsed.netloc}{parsed.path}")
         if not path_match:
             raise PodURLParseError(
                 url,
-                "Path must match wss://stream.runflare.com/exec/{service_id}/",
+                "Path must match wss://k8s.provider.com/exec/{service_id}/",
             )
         service_id = path_match.group(1)  # kept as str; stored in cluster
 
@@ -127,9 +123,7 @@ class RunFlareProvider:
 
         def _require(key: str) -> str:
             if not (values := qp.get(key)):
-                raise PodURLParseError(
-                    url, f"Missing required query parameter: {key!r}"
-                )
+                raise PodURLParseError(url, f"Missing required query parameter: {key!r}")
             return values[0]
 
         token = _require("token")
@@ -152,7 +146,7 @@ class RunFlareProvider:
             pod_name=pod_name,
             service=svc,
             deployment=dep,
-            cluster=service_id,  # RunFlare service_id stored here
+            cluster=service_id,  # PlainTTY service_id stored here
             cols=cols,
         )
         return identity, token
@@ -160,7 +154,7 @@ class RunFlareProvider:
     # ── Shell lifecycle ───────────────────────────────────────────────────────
 
     async def init_shell(self, ws: ClientConnection, schema: WssSchema) -> None:
-        """Initialise the RunFlare PTY shell.
+        """Initialise the PlainTTY PTY shell.
 
         Phase 1 — drain the login banner (idle timeout).
         Phase 2 — suppress PS1, disable echo, set terminal width, probe ready.
@@ -169,7 +163,7 @@ class RunFlareProvider:
 
         # Phase 1: absorb banner / initial prompt
         banner = await _drain_idle(ws, _BANNER_IDLE_TIMEOUT)
-        logger.debug("RunFlare Phase 1 — banner drained (%d chars)", len(banner))
+        logger.debug("PlainTTY Phase 1 — banner drained (%d chars)", len(banner))
 
         # Phase 2: atomic init + ready probe
         ready_sentinel = f"__READY_{secrets.token_urlsafe(16)}__"
@@ -177,7 +171,7 @@ class RunFlareProvider:
         await ws.send(init_payload)
         await _recv_until(ws, ready_sentinel)
         logger.debug(
-            "RunFlare Phase 2 — shell initialised (PS1 suppressed, echo off, cols=%d)",
+            "PlainTTY Phase 2 — shell initialised (PS1 suppressed, echo off, cols=%d)",
             cols,
         )
 
@@ -204,9 +198,7 @@ class RunFlareProvider:
         output, exit_code = _parse_command_output(raw, out_sentinel, exit_sentinel)
 
         if exit_code != 0:
-            raise NamespaceDetectionError(
-                f"cat returned exit code {exit_code}: {output!r}"
-            )
+            raise NamespaceDetectionError(f"cat returned exit code {exit_code}: {output!r}")
 
         namespace = output.strip()
         if not namespace:
@@ -218,16 +210,16 @@ class RunFlareProvider:
     # ── Pod discovery ─────────────────────────────────────────────────────────
 
     async def list_pods(self, token: str, **kwargs: Any) -> list[PodIdentity]:
-        """Enumerate pods via the RunFlare REST API.
+        """Enumerate pods via the PlainTTY REST API.
 
         Not yet implemented — raises ``NotImplementedError``.
-        Implement by calling the RunFlare management API with *token* and
+        Implement by calling the PlainTTY management API with *token* and
         returning a ``PodIdentity`` per pod.
         """
         raise NotImplementedError(
-            "RunFlareProvider.list_pods is not yet implemented. "
-            "Contribute an implementation that calls the RunFlare management API."
+            "PlainTTYProvider.list_pods is not yet implemented. "
+            "Contribute an implementation that calls the PlainTTY management API."
         )
 
     def __repr__(self) -> str:
-        return f"RunFlareProvider(cols={self.cols})"
+        return f"PlainTTYProvider(cols={self.cols})"

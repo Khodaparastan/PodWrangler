@@ -6,7 +6,6 @@ from typing import Any, Protocol, runtime_checkable
 from pydantic import BaseModel, ConfigDict, Field, model_serializer
 from websockets import ClientConnection
 
-
 # ── Canonical pod identity (K8s-standard) ────────────────────────────────────
 
 
@@ -25,7 +24,7 @@ class PodIdentity(BaseModel):
     deployment: str | None = None  # ReplicaSet / StatefulSet hash segment
     container: str | None = None  # target container (multi-container pods)
     cluster: str | None = None  # cluster identifier / API server host
-    cols: int | None = None  # terminal width hint (provider-specific, e.g. RunFlare)
+    cols: int | None = None  # terminal width hint (provider-specific, e.g. PlainTTY)
 
     @property
     def label(self) -> str:
@@ -49,11 +48,11 @@ class WssSchema(BaseModel):
         url:              Fully-qualified ``wss://`` URL ready to connect.
         is_binary_framed: ``True`` when the provider uses binary channel
                           framing (e.g. Kubernetes ``v4.channel.k8s.io``);
-                          ``False`` for plain-text PTY streams (e.g. RunFlare).
+                          ``False`` for plain-text PTY streams (e.g. PlainTTY).
         subprotocols:     WebSocket sub-protocol negotiation list.  Empty for
                           plain-text providers.
         extra:            Provider-specific connection metadata (e.g.
-                          ``{"service_id": 42, "cols": 220}`` for RunFlare).
+                          ``{"service_id": 42, "cols": 220}`` for PlainTTY).
                           Consumers should treat this as opaque unless they
                           know the concrete provider type.
     """
@@ -78,9 +77,7 @@ class WssSchema(BaseModel):
         Prevents credential leakage when ``WssSchema`` is serialised for
         logging, caching, or audit trails.
         """
-        safe_extra = {
-            k: ("***" if k == "bearer_token" else v) for k, v in self.extra.items()
-        }
+        safe_extra = {k: ("***" if k == "bearer_token" else v) for k, v in self.extra.items()}
         return {
             "url": self._safe_url(),
             "is_binary_framed": self.is_binary_framed,
@@ -90,9 +87,7 @@ class WssSchema(BaseModel):
 
     def __repr__(self) -> str:
         # Redact ?token=... from URL and bearer_token from extra.
-        safe_extra = {
-            k: ("***" if k == "bearer_token" else v) for k, v in self.extra.items()
-        }
+        safe_extra = {k: ("***" if k == "bearer_token" else v) for k, v in self.extra.items()}
         return (
             f"WssSchema(url={self._safe_url()!r}, "
             f"is_binary_framed={self.is_binary_framed!r}, "
@@ -126,7 +121,7 @@ class ProviderSpec(Protocol):
         in Python.
     """
 
-    #: Short, stable identifier used in labels and logs (e.g. ``"runflare"``).
+    #: Short, stable identifier used in labels and logs (e.g. ``"plaintty"``).
     name: str
 
     # ── URL / schema ─────────────────────────────────────────────────────────

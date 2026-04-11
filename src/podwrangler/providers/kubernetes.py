@@ -46,7 +46,7 @@ class KubernetesProvider:
     .. note::
         ``init_shell`` and ``detect_namespace`` are **not yet implemented**.
         The binary channel framing and resize protocol differ substantially
-        from the plain-text PTY approach used by RunFlare.  Contributions
+        from the plain-text PTY approach used by PlainTTY.  Contributions
         are welcome.
 
     Args:
@@ -82,9 +82,7 @@ class KubernetesProvider:
                         are not set.
         """
         if not identity.namespace:
-            raise ValueError(
-                "KubernetesProvider requires identity.namespace to build the URL"
-            )
+            raise ValueError("KubernetesProvider requires identity.namespace to build the URL")
 
         scheme = "wss" if self.use_tls else "ws"
         path = f"/api/v1/namespaces/{identity.namespace}/pods/{identity.pod_name}/exec"
@@ -119,7 +117,8 @@ class KubernetesProvider:
             },
         )
 
-    def parse_url(self, url: str) -> tuple[PodIdentity, str]:
+    @staticmethod
+    def parse_url(url: str) -> tuple[PodIdentity, str]:
         """Parse a Kubernetes exec WebSocket URL into ``(PodIdentity, token)``.
 
         The Bearer token cannot be recovered from the URL (it is passed as a
@@ -181,8 +180,9 @@ class KubernetesProvider:
             "Binary channel framing (v4.channel.k8s.io) support is required."
         )
 
+    @staticmethod
     async def detect_namespace(
-        self, ws: ClientConnection, identity: PodIdentity, schema: WssSchema
+        ws: ClientConnection, identity: PodIdentity, schema: WssSchema
     ) -> str:
         """Detect the pod namespace.
 
