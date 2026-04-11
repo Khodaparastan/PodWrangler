@@ -54,6 +54,7 @@ def add_pod(
     url: str = typer.Option(..., "--url", help="WebSocket URL for the pod."),
     token: str = typer.Option("", "--token", "-t", help="Auth token."),
     namespace: str | None = typer.Option(None, "--namespace", "-n", help="Namespace override."),
+    insecure: bool = typer.Option(False, "--insecure", "-k", help="Skip TLS certificate verification."),
     api_url: str | None = typer.Option(None, "--api-url", "-u", envvar="PODWRANGLER_API_URL"),
 ):
     """Register a new pod."""
@@ -63,6 +64,7 @@ def add_pod(
         "url": url,
         "token": token,
         "namespace": namespace,
+        "insecure": insecure,
     }
     try:
         pod = client.create_pod(payload, base_url=api_url)
@@ -79,12 +81,13 @@ def update_pod(
     url: str | None = typer.Option(None, "--url", help="New WebSocket URL."),
     token: str | None = typer.Option(None, "--token", "-t", help="New auth token."),
     namespace: str | None = typer.Option(None, "--namespace", "-n", help="New namespace."),
+    insecure: bool | None = typer.Option(None, "--insecure/--no-insecure", "-k", help="Skip TLS certificate verification."),
     api_url: str | None = typer.Option(None, "--api-url", "-u", envvar="PODWRANGLER_API_URL"),
 ):
     """Update an existing pod's connection details."""
     payload = {
         k: v
-        for k, v in {"url": url, "token": token, "namespace": namespace}.items()
+        for k, v in {"url": url, "token": token, "namespace": namespace, "insecure": insecure}.items()
         if v is not None
     }
     if not payload:

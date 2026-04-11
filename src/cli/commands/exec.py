@@ -15,10 +15,13 @@ def run_command(
     command: str = typer.Argument(..., help="Shell command to execute."),
     timeout: float = typer.Option(60.0, "--timeout", "-T", help="Timeout in seconds."),
     check: bool = typer.Option(False, "--check", help="Raise error on non-zero exit code."),
+    insecure: bool = typer.Option(False, "--insecure", "-k", help="Skip TLS certificate verification."),
     api_url: str | None = typer.Option(None, "--api-url", "-u", envvar="PODWRANGLER_API_URL"),
 ):
     """Run a shell command on a single pod."""
     try:
+        if insecure:
+            client.update_pod(alias, {"insecure": True}, base_url=api_url)
         with output.console.status(f"Running on [cyan]{alias}[/]…", spinner="dots"):
             result = client.exec_pod(alias, command, timeout=timeout, check=check, base_url=api_url)
         output.command_result(result)
@@ -37,6 +40,7 @@ def run_many(
     command: str = typer.Argument(..., help="Shell command to execute on all pods."),
     timeout: float = typer.Option(60.0, "--timeout", "-T", help="Timeout in seconds."),
     check: bool = typer.Option(False, "--check", help="Raise error on non-zero exit code."),
+    insecure: bool = typer.Option(False, "--insecure", "-k", help="Skip TLS certificate verification."),
     api_url: str | None = typer.Option(None, "--api-url", "-u", envvar="PODWRANGLER_API_URL"),
 ):
     """Run a shell command on multiple pods in parallel."""
@@ -45,6 +49,9 @@ def run_many(
         output.error("No aliases provided.")
         raise typer.Exit(1)
     try:
+        if insecure:
+            for a in alias_list:
+                client.update_pod(a, {"insecure": True}, base_url=api_url)
         with output.console.status(f"Running on {len(alias_list)} pod(s)…", spinner="dots"):
             data = client.exec_multi(
                 alias_list, command, timeout=timeout, check=check, base_url=api_url
