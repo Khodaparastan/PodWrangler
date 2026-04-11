@@ -15,12 +15,14 @@ class PodCreate(BaseModel):
     url: str = Field(min_length=1, description="Provider-specific WebSocket URL")
     token: str = Field(default="", description="Auth token (may be embedded in URL)")
     namespace: str | None = Field(default=None, description="Namespace override")
+    insecure: bool = Field(default=False, description="Skip TLS certificate verification")
 
 
 class PodUpdate(BaseModel):
     url: str | None = None
     token: str | None = None
     namespace: str | None = None
+    insecure: bool | None = None
 
 
 class PodResponse(BaseModel):
@@ -29,6 +31,7 @@ class PodResponse(BaseModel):
     provider_name: str
     url: str
     namespace: str | None
+    insecure: bool
     created_at: datetime
     updated_at: datetime
 

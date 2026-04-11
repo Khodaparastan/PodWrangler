@@ -11,6 +11,7 @@ import podwrangler as pw
 from podwrangler.providers import KubernetesProvider, PlainTTYProvider
 
 from .config import settings
+from .database import engine
 from .db_models import CommandRecord, PodRecord
 from .schemas import (
     CommandRequest,
@@ -44,6 +45,7 @@ async def create_pod(data: PodCreate, session: AsyncSession) -> PodRecord:
         url=data.url,
         token=data.token,
         namespace=data.namespace,
+        insecure=data.insecure,
     )
     session.add(record)
     await session.commit()
@@ -73,6 +75,8 @@ async def update_pod(record: PodRecord, data: PodUpdate, session: AsyncSession) 
         record.token = data.token
     if data.namespace is not None:
         record.namespace = data.namespace
+    if data.insecure is not None:
+        record.insecure = data.insecure
     record.updated_at = datetime.now(UTC)
     session.add(record)
     await session.commit()
@@ -105,6 +109,7 @@ async def run_command_on_pod(
         endpoint,
         namespace=record.namespace,
         connect_timeout=settings.connect_timeout,
+        insecure=record.insecure,
     )
 
     async with pod_session:
@@ -134,21 +139,22 @@ async def run_command_on_many(
     """Fan-out a command to multiple pods concurrently."""
 
     async def _run_one(alias: str) -> CommandResultResponse | PodErrorResponse:
-        record = await get_pod(alias, db_session)
-        if record is None:
-            return PodErrorResponse(pod_alias=alias, error=f"Pod {alias!r} not found")
-        try:
-            return await run_command_on_pod(
-                record,
-                CommandRequest(
-                    command=req.command,
-                    timeout=req.timeout,
-                    check=req.check,
-                ),
-                db_session,
-            )
-        except Exception as exc:
-            return PodErrorResponse(pod_alias=alias, error=str(exc))
+        async with AsyncSession(engine) as session:
+            record = await get_pod(alias, session)
+            if record is None:
+                return PodErrorResponse(pod_alias=alias, error=f"Pod {alias!r} not found")
+            try:
+                return await run_command_on_pod(
+                    record,
+                    CommandRequest(
+                        command=req.command,
+                        timeout=req.timeout,
+                        check=req.check,
+                    ),
+                    session,
+                )
+            except Exception as exc:
+                return PodErrorResponse(pod_alias=alias, error=str(exc))
 
     outcomes = await asyncio.gather(*[_run_one(a) for a in req.aliases])
 

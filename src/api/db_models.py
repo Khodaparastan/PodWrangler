@@ -24,6 +24,7 @@ class PodRecord(SQLModel, table=True):
     url: str  # provider-specific WebSocket URL
     token: str  # auth token (stored as plain text; encrypt at rest externally)
     namespace: str | None = Field(default=None)
+    insecure: bool = Field(default=False)
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)
 
