@@ -1,0 +1,29 @@
+version: "3.9"
+
+# ── PodWrangler — SQLite (single-container, zero external deps) ───────────────
+services:
+  api:
+    build:
+      context: .
+      target: runtime
+    image: podwrangler:latest
+    container_name: podwrangler-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - podwrangler_data:/data
+    environment:
+      PODWRANGLER_DATABASE_URL: "sqlite+aiosqlite:////data/pods.db"
+      PODWRANGLER_API_HOST: "0.0.0.0"
+      PODWRANGLER_API_PORT: "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  podwrangler_data:
