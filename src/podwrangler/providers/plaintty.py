@@ -82,12 +82,18 @@ class PlainTTYProvider:
         The terminal width is taken from ``identity.cols`` when set (populated
         by ``parse_url`` from the original URL), falling back to ``self.cols``.
         """
-        service_id = identity.cluster  # PlainTTY stores service_id in cluster
-        if service_id is None:
+        cluster = identity.cluster  # PlainTTY stores "host/service_id" in cluster
+        if cluster is None:
             raise ValueError("PlainTTYProvider requires identity.cluster to hold the service_id")
+        if "/" in cluster:
+            host, service_id = cluster.split("/", 1)
+        else:
+            # legacy: cluster holds only service_id, fall back to default host
+            host = "k8s.provider.com"
+            service_id = cluster
         cols = identity.cols if identity.cols is not None else self.cols
         url = (
-            f"wss://k8s.provider.com/exec/{service_id}/"
+            f"wss://{host}/exec/{service_id}/"
             f"?token={token}&cols={cols}&pod={identity.pod_name}"
         )
         return WssSchema(
@@ -115,9 +121,10 @@ class PlainTTYProvider:
         if not path_match:
             raise PodURLParseError(
                 url,
-                "Path must match wss://k8s.provider.com/exec/{service_id}/",
+                "Path must match wss://{host}/exec/{service_id}/",
             )
         service_id = path_match.group(1)  # kept as str; stored in cluster
+        host = parsed.netloc  # real host preserved for build_wss_schema
 
         qp = parse_qs(parsed.query)
 
@@ -146,7 +153,7 @@ class PlainTTYProvider:
             pod_name=pod_name,
             service=svc,
             deployment=dep,
-            cluster=service_id,  # PlainTTY service_id stored here
+            cluster=f"{host}/{service_id}",  # "host/service_id" stored here
             cols=cols,
         )
         return identity, token
