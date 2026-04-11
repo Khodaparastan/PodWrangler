@@ -34,13 +34,13 @@ Always check implementation status before generating code that calls these metho
 
 | Method             | Provider             | Status                                           |
 |--------------------|----------------------|--------------------------------------------------|
-| `build_wss_schema` | RunFlare, Kubernetes | ✅ Implemented                                    |
-| `parse_url`        | RunFlare, Kubernetes | ✅ Implemented                                    |
-| `init_shell`       | RunFlare             | ✅ Implemented                                    |
-| `detect_namespace` | RunFlare             | ✅ Implemented (reads serviceaccount file)        |
+| `build_wss_schema` | PlainTTY, Kubernetes | ✅ Implemented                                    |
+| `parse_url`        | PlainTTY, Kubernetes | ✅ Implemented                                    |
+| `init_shell`       | PlainTTY             | ✅ Implemented                                    |
+| `detect_namespace` | PlainTTY             | ✅ Implemented (reads serviceaccount file)        |
 | `detect_namespace` | Kubernetes           | ✅ Implemented (returns `identity.namespace`)     |
 | `init_shell`       | Kubernetes           | ❌ Not implemented — raises `NotImplementedError` |
-| `list_pods`        | RunFlare             | ❌ Not implemented — raises `NotImplementedError` |
+| `list_pods`        | PlainTTY             | ❌ Not implemented — raises `NotImplementedError` |
 | `list_pods`        | Kubernetes           | ❌ Not implemented — raises `NotImplementedError` |
 
 > If a user asks you to use `list_pods` or `KubernetesProvider` sessions, warn them about
@@ -59,7 +59,7 @@ pw.PodSession(...)
 
 # WRONG — never import from sub-modules
 from podwrangler.session import PodSession
-from podwrangler.providers.runflare import RunFlareProvider
+from podwrangler.providers.plaintty import PlainTTYProvider
 ```
 
 ### 4.2 Session Lifecycle
@@ -128,14 +128,14 @@ print(str(result))            # also works — __str__ returns output
 print(result)                 # WRONG — prints model repr, not output text
 ```
 
-### 4.6 RunFlare `cluster` Field = `service_id`
+### 4.6 PlainTTY `cluster` Field = `service_id`
 
-When constructing `PodIdentity` for RunFlare manually, the numeric service ID goes in `cluster`:
+When constructing `PodIdentity` for PlainTTY manually, the numeric service ID goes in `cluster`:
 
 ```python
 identity = pw.PodIdentity(
     pod_name="my-app-abc-xyz",
-    cluster="45582",   # RunFlare service_id — NOT a Kubernetes cluster name
+    cluster="45582",   # PlainTTY service_id — NOT a Kubernetes cluster name
 )
 ```
 
@@ -223,7 +223,7 @@ Follow this checklist when implementing a new `ProviderSpec`:
 
 ## 9. Things Agents Must Never Do
 
-- ❌ Call `list_pods()` on `RunFlareProvider` or `KubernetesProvider` — it raises `NotImplementedError`.
+- ❌ Call `list_pods()` on `PlainTTYProvider` or `KubernetesProvider` — it raises `NotImplementedError`.
 - ❌ Use `KubernetesProvider` for a full session (connect + run) — `init_shell` is not implemented.
 - ❌ Import from sub-modules (`podwrangler.session`, `podwrangler.models`, etc.).
 - ❌ Mutate frozen model instances — always construct new ones.
@@ -242,7 +242,7 @@ Follow this checklist when implementing a new `ProviderSpec`:
 import podwrangler as pw
 
 # --- Providers ---
-provider = pw.RunFlareProvider(cols=220)
+provider = pw.PlainTTYProvider(cols=220)
 provider = pw.KubernetesProvider(host="k8s.example.com:6443", use_tls=True)
 
 # --- Session from URL ---

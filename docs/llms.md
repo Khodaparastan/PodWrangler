@@ -23,7 +23,7 @@
 PodSession          PodRegistry
 PodEndpoint         PodConfig           CommandResult
 PodIdentity         WssSchema           ProviderSpec
-RunFlareProvider    KubernetesProvider
+PlainTTYProvider    KubernetesProvider
 ConnectionState
 PodClientError      PodNotFoundError    PodConnectionError
 PodNotConnectedError PodCommandError    PodCommandTimeoutError
@@ -34,7 +34,7 @@ Everything above is importable directly from `podwrangler`:
 
 ```python
 import podwrangler as pw
-pw.PodSession / pw.RunFlareProvider / pw.PodCommandError  # etc.
+pw.PodSession / pw.PlainTTYProvider / pw.PodCommandError  # etc.
 ```
 
 ---
@@ -44,7 +44,7 @@ pw.PodSession / pw.RunFlareProvider / pw.PodCommandError  # etc.
 ```
 PodIdentity          — frozen Pydantic model, provider-agnostic pod descriptor
 WssSchema            — frozen Pydantic model, resolved WebSocket connection spec
-ProviderSpec         — Protocol (structural); RunFlareProvider / KubernetesProvider implement it
+ProviderSpec         — Protocol (structural); PlainTTYProvider / KubernetesProvider implement it
 PodEndpoint          — frozen Pydantic model: identity + provider + token (SecretStr)
 PodConfig            — frozen Pydantic model: endpoint + confirmed namespace
 CommandResult        — frozen Pydantic model: command output + exit_code + error
@@ -56,14 +56,14 @@ PodRegistry          — plain class: alias catalogue + session factory
 
 ## PROVIDERS
 
-### RunFlareProvider
+### PlainTTYProvider
 
 ```python
-provider = pw.RunFlareProvider(cols=220)   # cols: int, default 220
-provider.name  # → "runflare"
+provider = pw.PlainTTYProvider(cols=220)   # cols: int, default 220
+provider.name  # → "plaintty"
 ```
 
-- Plain-text PTY stream over `wss://stream.runflare.com/exec/{service_id}/`
+- Plain-text PTY stream over `wss://k8s.provider.com/exec/{service_id}/`
 - URL query params: `token`, `cols`, `pod`
 - `identity.cluster` holds the numeric `service_id` (as a string)
 - `init_shell`: drains banner, suppresses PS1, disables echo, sets stty cols — **fully implemented**
@@ -101,7 +101,7 @@ pw.PodIdentity(
     service: str | None = None,     # logical service / deployment name
     deployment: str | None = None,  # ReplicaSet hash segment
     container: str | None = None,   # for multi-container pods
-    cluster: str | None = None,     # cluster ID or API server host; RunFlare stores service_id here
+    cluster: str | None = None,     # cluster ID or API server host; PlainTTY stores service_id here
     cols: int | None = None,        # terminal width hint
 )
 identity.label  # → "{namespace}/{service}/{deployment}/{pod_short}"
@@ -119,7 +119,7 @@ pw.WssSchema(
 ```
 
 - Tokens are **auto-redacted** in `repr()` and `model_serializer` output.
-- `extra` for RunFlare: `{"service_id": "45582", "cols": 220}`
+- `extra` for PlainTTY: `{"service_id": "45582", "cols": 220}`
 - `extra` for Kubernetes: `{"host": ..., "namespace": ..., "pod": ..., "container": ..., "shell_cmd": ..., "bearer_token": ...}`
 
 ### PodEndpoint (frozen Pydantic)
@@ -147,7 +147,7 @@ endpoint.label       # → "{provider}/{namespace}/{service}/{deployment}/{pod_s
 ```python
 config = pw.PodConfig(endpoint: PodEndpoint, namespace: str)
 config.label    # → "{provider}/{namespace}/{service}/{deployment}/{pod_short}"
-config.project  # → alias for namespace (RunFlare terminology)
+config.project  # → alias for namespace (PlainTTY terminology)
 ```
 
 Built lazily by `PodSession` after namespace detection. Accessible via `session.config`.
@@ -346,7 +346,7 @@ Values are lowercase strings.
 
 | Name | Value | Used in |
 |---|---|---|
-| `DEFAULT_TERMINAL_COLS` | `220` | `RunFlareProvider` default cols |
+| `DEFAULT_TERMINAL_COLS` | `220` | `PlainTTYProvider` default cols |
 | `DEFAULT_CONNECT_TIMEOUT` | `15.0` | `PodSession`, `PodRegistry.session` |
 | `DEFAULT_COMMAND_TIMEOUT` | `30.0` | `PodSession.run`, `run_many` |
 | `MAX_RECONNECT_ATTEMPTS` | `3` | Auto-reconnect loop |
@@ -354,12 +354,12 @@ Values are lowercase strings.
 
 ---
 
-## RUNFLARE-SPECIFIC NOTES
+## PLAINTTY-SPECIFIC NOTES
 
-- WSS URL format: `wss://stream.runflare.com/exec/{service_id}/?token={JWT}&cols={cols}&pod={pod_name}`
+- WSS URL format: `wss://k8s.provider.com/exec/{service_id}/?token={JWT}&cols={cols}&pod={pod_name}`
 - `service_id` is a numeric string stored in `PodIdentity.cluster`.
 - Pod name follows K8s convention: `{service}-{rs_hash}-{pod_hash}` (e.g. `my-app-deploy-6f9db84d4-7d4qx`).
-- `RunFlareProvider.parse_url` auto-derives `service` and `deployment` from the pod name.
+- `PlainTTYProvider.parse_url` auto-derives `service` and `deployment` from the pod name.
 - Shell init sequence: drain banner → suppress PS1 → disable echo → set stty cols → probe ready sentinel.
 - Namespace is read from `/run/secrets/kubernetes.io/serviceaccount/namespace` inside the pod.
 
@@ -403,7 +403,7 @@ class MyProvider:
 import asyncio, podwrangler as pw
 
 async def main():
-    provider = pw.RunFlareProvider()
+    provider = pw.PlainTTYProvider()
     async with pw.PodSession.from_url(WSS_URL, provider) as s:
         print(await s.run("hostname"))
 
@@ -460,15 +460,15 @@ except pw.PodConnectionError as e:
     print(f"Network error: {e.reason}")
 ```
 
-### Pattern 6 — Manual endpoint construction (RunFlare, no URL)
+### Pattern 6 — Manual endpoint construction (PlainTTY, no URL)
 
 ```python
-provider = pw.RunFlareProvider(cols=329)
+provider = pw.PlainTTYProvider(cols=329)
 identity = pw.PodIdentity(
     pod_name="my-svc-deploy-abc12-xyz99",
     service="my-svc-deploy",
     deployment="abc12",
-    cluster="45582",   # RunFlare service_id
+    cluster="45582",   # PlainTTY service_id
     cols=329,
 )
 endpoint = pw.PodEndpoint(identity=identity, provider=provider, token=JWT)
@@ -515,8 +515,8 @@ podwrangler/
   registry.py          — PodRegistry (alias catalogue)
   utils.py             — internal helpers: strip_ansi, _recv_until, _drain_idle, _make_sentinels, _parse_command_output
   providers/
-    __init__.py        — re-exports PodIdentity, WssSchema, ProviderSpec, RunFlareProvider, KubernetesProvider
+    __init__.py        — re-exports PodIdentity, WssSchema, ProviderSpec, PlainTTYProvider, KubernetesProvider
     base.py            — PodIdentity, WssSchema, ProviderSpec (Protocol)
-    runflare.py        — RunFlareProvider
+    plaintty.py        — PlainTTYProvider
     kubernetes.py      — KubernetesProvider
 ```

@@ -1,6 +1,6 @@
 # PodWrangler — Complete API Usage Documentation
 
-PodWrangler is an async Python library for executing shell commands inside Kubernetes pods over WebSocket connections. It is provider-agnostic: the same session/registry API works with RunFlare, native Kubernetes, or any custom provider.
+PodWrangler is an async Python library for executing shell commands inside Kubernetes pods over WebSocket connections. It is provider-agnostic: the same session/registry API works with PlainTTY, native Kubernetes, or any custom provider.
 
 ---
 
@@ -19,7 +19,7 @@ PodRegistry          ← alias catalogue & session factory
     └── PodSession   ← async WebSocket session (run commands)
           └── PodEndpoint  ← identity + provider + token
                 └── ProviderSpec  ← URL build/parse, shell init, namespace detect
-                      ├── RunFlareProvider
+                      ├── PlainTTYProvider
                       └── KubernetesProvider
 ```
 
@@ -41,12 +41,12 @@ PodRegistry          ← alias catalogue & session factory
 
 ## Providers
 
-### `RunFlareProvider`
+### `PlainTTYProvider`
 
-Connects to RunFlare's plain-text PTY WebSocket streaming service at `wss://stream.runflare.com/exec/{service_id}/`.
+Connects to PlainTTY's plain-text PTY WebSocket streaming service at `wss://k8sProvider.com/exec/{service_id}/`.
 
 ```python
-provider = pw.RunFlareProvider(cols=220)   # cols defaults to 220
+provider = pw.PlainTTYProvider(cols=220)   # cols defaults to 220
 ```
 
 **Constructor args:**
@@ -55,7 +55,7 @@ provider = pw.RunFlareProvider(cols=220)   # cols defaults to 220
 |--------|-------|---------|--------------------------------------------------|
 | `cols` | `int` | `220`   | Terminal width sent in the WSS URL and to `stty` |
 
-**`provider.name`** → `"runflare"`
+**`provider.name`** → `"plaintty"`
 
 ---
 
@@ -118,7 +118,7 @@ Fully-resolved WebSocket connection specification. Produced by `provider.build_w
 | Field              | Type              | Description                                                    |
 |--------------------|-------------------|----------------------------------------------------------------|
 | `url`              | `str`             | Fully-qualified `wss://` URL                                   |
-| `is_binary_framed` | `bool`            | `True` for K8s binary framing; `False` for RunFlare plain-text |
+| `is_binary_framed` | `bool`            | `True` for K8s binary framing; `False` for PlainTTY plain-text |
 | `subprotocols`     | `tuple[str, ...]` | WebSocket sub-protocols (e.g. `("v4.channel.k8s.io",)`)        |
 | `extra`            | `dict[str, Any]`  | Provider-specific metadata (service_id, cols, bearer_token…)   |
 
@@ -170,7 +170,7 @@ config = pw.PodConfig(endpoint=endpoint, namespace="production")
 | Property         | Returns | Description                                                   |
 |------------------|---------|---------------------------------------------------------------|
 | `config.label`   | `str`   | `"{provider}/{namespace}/{service}/{deployment}/{pod_short}"` |
-| `config.project` | `str`   | Alias for `namespace` (RunFlare terminology)                  |
+| `config.project` | `str`   | Alias for `namespace` (PlainTTY terminology)                  |
 
 ---
 
@@ -399,7 +399,7 @@ pods = registry.get_by_service("my-app-deploy")
 Return all endpoints belonging to a named provider.
 
 ```python
-pods = registry.get_by_provider("runflare")
+pods = registry.get_by_provider("plaintty")
 ```
 
 ---
@@ -491,15 +491,15 @@ All exceptions inherit from `PodClientError`.
 
 ## Complete Usage Examples
 
-### Example 1 — Single pod, RunFlare
+### Example 1 — Single pod, PlainTTY
 
 ```python
 import asyncio
 import podwrangler as pw
 
 async def main():
-    provider = pw.RunFlareProvider(cols=220)
-    wss_url = "wss://stream.runflare.com/exec/45582/?token=<JWT>&cols=220&pod=my-app-abc-xyz"
+    provider = pw.PlainTTYProvider(cols=220)
+    wss_url = "wss://k8s.provider.com/exec/45582/?token=<JWT>&cols=220&pod=my-app-abc-xyz"
 
     async with pw.PodSession.from_url(wss_url, provider) as session:
         print("Namespace:", session.namespace)
@@ -522,7 +522,7 @@ import asyncio
 import podwrangler as pw
 
 async def main():
-    provider = pw.RunFlareProvider()
+    provider = pw.PlainTTYProvider()
     registry = pw.PodRegistry()
 
     registry.register_from_url("pod-1", WSS1, provider)
@@ -551,7 +551,7 @@ async def run_on(alias: str, registry: pw.PodRegistry, cmd: str):
         return await s.run(cmd)
 
 async def main():
-    provider = pw.RunFlareProvider()
+    provider = pw.PlainTTYProvider()
     registry = pw.PodRegistry()
     registry.register_from_url("pod-1", WSS1, provider)
     registry.register_from_url("pod-2", WSS2, provider)
@@ -607,13 +607,13 @@ await session.close()
 ### Example 6 — Manual PodEndpoint construction (no URL parsing)
 
 ```python
-provider = pw.RunFlareProvider(cols=329)
+provider = pw.PlainTTYProvider(cols=329)
 
 identity = pw.PodIdentity(
     pod_name="transport-grm-deploy-6f9db84d4-7d4qx",
     service="transport-grm-deploy",
     deployment="6f9db84d4",
-    cluster="45582",   # RunFlare service_id goes here
+    cluster="45582",   # PlainTTY service_id goes here
     cols=329,
 )
 

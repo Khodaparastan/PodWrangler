@@ -29,7 +29,7 @@
 
 PodWrangler is an **async Python library** for executing shell commands inside Kubernetes pods exposed via WebSocket-based terminal services.
 
-The library is **provider-agnostic**: all knowledge about a specific access layer (URL schema, WebSocket framing, shell initialisation, namespace detection) is encapsulated in a `ProviderSpec` implementation. Built-in providers cover [RunFlare](https://runflare.com) (plain-text PTY over WebSocket) and the native Kubernetes exec API (binary-framed, `v4.channel.k8s.io`).
+The library is **provider-agnostic**: all knowledge about a specific access layer (URL schema, WebSocket framing, shell initialisation, namespace detection) is encapsulated in a `ProviderSpec` implementation. Built-in providers cover [PlainTTY](https://plaintty.com) (plain-text PTY over WebSocket) and the native Kubernetes exec API (binary-framed, `v4.channel.k8s.io`).
 
 ```
 User code
@@ -54,27 +54,28 @@ Key characteristics:
 - **Immutable config** — `PodEndpoint` and `PodConfig` are frozen Pydantic models; validated at construction time.
 - **Sentinel-based I/O** — cryptographically random tokens delimit command output and exit codes over the raw WebSocket stream (plain-text providers).
 - **Optional auto-reconnect** — exponential back-off, capped at `MAX_RECONNECT_ATTEMPTS`.
-- **Namespace auto-detection** — delegated to the provider (e.g. reads K8s downward-API file for RunFlare).
+- **Namespace auto-detection** — delegated to the provider (e.g. reads K8s downward-API file for PlainTTY).
 
 ---
 
 ## 2. Module Map
 
 ```
-podwrangler/
-├── __init__.py           Public re-exports (all public symbols)
-├── consts.py             Compile-time constants and compiled regexes
-├── enums.py              ConnectionState StrEnum
-├── exceptions.py         Exception hierarchy (9 classes)
-├── models.py             Pydantic data models (CommandResult, PodEndpoint, PodConfig)
-├── registry.py           PodRegistry — alias catalogue + session factory + discovery
-├── session.py            PodSession  — async WebSocket session + command runner
-├── utils.py              Internal helpers (ANSI stripping, sentinels, parsing, recv)
-└── providers/
-    ├── __init__.py       Provider re-exports
-    ├── base.py           PodIdentity, WssSchema, ProviderSpec (Protocol)
-    ├── runflare.py       RunFlareProvider — plain-text PTY over RunFlare WSS
-    └── kubernetes.py     KubernetesProvider — binary-framed K8s exec API (stub)
+src/
+└── podwrangler/
+    ├── __init__.py           Public re-exports (all public symbols)
+    ├── consts.py             Compile-time constants and compiled regexes
+    ├── enums.py              ConnectionState StrEnum
+    ├── exceptions.py         Exception hierarchy (9 classes)
+    ├── models.py             Pydantic data models (CommandResult, PodEndpoint, PodConfig)
+    ├── registry.py           PodRegistry — alias catalogue + session factory + discovery
+    ├── session.py            PodSession  — async WebSocket session + command runner
+    ├── utils.py              Internal helpers (ANSI stripping, sentinels, parsing, recv)
+    └── providers/
+        ├── __init__.py       Provider re-exports
+        ├── base.py           PodIdentity, WssSchema, ProviderSpec (Protocol)
+        ├── plaintty.py       PlainTTYProvider — plain-text PTY over PlainTTY WSS
+        └── kubernetes.py     KubernetesProvider — binary-framed K8s exec API (stub)
 ```
 
 ---
@@ -100,7 +101,7 @@ graph TD
 
         subgraph providers
             PBASE[providers/base.py]
-            PRF[providers/runflare.py]
+            PRF[providers/plaintty.py]
             PK8S[providers/kubernetes.py]
         end
     end
@@ -166,13 +167,13 @@ classDiagram
 
 `PodIdentity` is a **frozen dataclass** following standard Kubernetes conventions:
 
-| Field       | K8s concept             | RunFlare mapping              | K8s direct mapping      |
+| Field       | K8s concept             | PlainTTY mapping              | K8s direct mapping      |
 |-------------|-------------------------|-------------------------------|-------------------------|
 | `pod_name`  | Pod name                | `pod` query param             | path segment            |
 | `namespace` | Namespace               | detected at runtime           | path segment            |
 | `service`   | Deployment name         | derived via `_derive_service` | derived                 |
 | `container` | Container name          | N/A (single container)        | `container` query param |
-| `cluster`   | API server / cluster ID | RunFlare `service_id`         | API server host         |
+| `cluster`   | API server / cluster ID | PlainTTY `service_id`         | API server host         |
 | `cols`      | Terminal width hint     | parsed from URL `cols=` param | N/A                     |
 
 ### 4.2 `WssSchema` — resolved connection spec
@@ -189,10 +190,10 @@ classDiagram
 
 Produced by `ProviderSpec.build_wss_schema`. Consumed by `PodSession` to open the WebSocket and drive the shell protocol.
 
-- `is_binary_framed=False` → plain-text PTY (RunFlare); frames are UTF-8 strings.
+- `is_binary_framed=False` → plain-text PTY (PlainTTY); frames are UTF-8 strings.
 - `is_binary_framed=True` → binary channel framing (K8s); each frame is prefixed with a channel-identifier byte.
 - `subprotocols` → passed to `ws_connect` for sub-protocol negotiation (e.g. `["v4.channel.k8s.io"]`).
-- `extra` → provider-specific metadata (e.g. `{"service_id": "42", "cols": 220}` for RunFlare; `{"bearer_token": "..."}` for K8s).
+- `extra` → provider-specific metadata (e.g. `{"service_id": "42", "cols": 220}` for PlainTTY; `{"bearer_token": "..."}` for K8s).
 - `WssSchema.__repr__` redacts `extra["bearer_token"]` as `***` to prevent credential leakage in logs.
 - `WssSchema` overrides `model_serializer` to redact `bearer_token` in `model_dump()` / `model_dump_json()` output, preventing credential leakage during serialisation.
 
@@ -201,7 +202,7 @@ Produced by `ProviderSpec.build_wss_schema`. Consumed by `PodSession` to open th
 ```python
 @runtime_checkable
 class ProviderSpec(Protocol):
-    name: str                                                    # "runflare", "kubernetes"
+    name: str                                                    # "plaintty", "kubernetes"
     def build_wss_schema(self, identity, token) -> WssSchema: ...
     def parse_url(self, url) -> tuple[PodIdentity, str]: ...    # → (identity, token)
     async def init_shell(self, ws, schema) -> None: ...
@@ -215,9 +216,9 @@ No inheritance required — implement the protocol structurally to add a new pro
 
 ### 4.4 Built-in providers
 
-#### `RunFlareProvider`
+#### `PlainTTYProvider`
 
-- Plain-text PTY stream over `wss://stream.runflare.com/exec/{service_id}/`.
+- Plain-text PTY stream over `wss://k8s.provider.com/exec/{service_id}/`.
 - `service_id` stored in `PodIdentity.cluster`; `cols` parsed from the URL stored in `PodIdentity.cols` (falls back to `self.cols` when absent) and reflected in `WssSchema.extra`.
 - Shell init: two-phase (drain banner → suppress PS1/echo/set cols/ready probe).
 - Namespace detection: reads `/run/secrets/kubernetes.io/serviceaccount/namespace` inside the pod.
@@ -505,20 +506,20 @@ classDiagram
 
 Shell initialisation is **fully delegated to the provider** via `provider.init_shell(ws, schema)`.
 
-### RunFlare implementation (plain-text PTY)
+### PlainTTY implementation (plain-text PTY)
 
 ```mermaid
 sequenceDiagram
-    participant RunFlareProvider
+    participant PlainTTYProvider
     participant Pod Shell
 
-    RunFlareProvider->>Pod Shell: (WebSocket open — shell spawns)
-    Pod Shell-->>RunFlareProvider: banner / initial prompt (drained with 0.5 s idle timeout)
+    PlainTTYProvider->>Pod Shell: (WebSocket open — shell spawns)
+    Pod Shell-->>PlainTTYProvider: banner / initial prompt (drained with 0.5 s idle timeout)
 
-    RunFlareProvider->>Pod Shell: PS1=''\nstty -echo cols {cols}\necho '__READY_{token}__'\n
-    Pod Shell-->>RunFlareProvider: (echo suppressed output + ready sentinel)
-    RunFlareProvider->>RunFlareProvider: _recv_until(ready_sentinel) — discard all
-    Note over RunFlareProvider: Shell is now silent, prompt-free, correct width
+    PlainTTYProvider->>Pod Shell: PS1=''\nstty -echo cols {cols}\necho '__READY_{token}__'\n
+    Pod Shell-->>PlainTTYProvider: (echo suppressed output + ready sentinel)
+    PlainTTYProvider->>PlainTTYProvider: _recv_until(ready_sentinel) — discard all
+    Note over PlainTTYProvider: Shell is now silent, prompt-free, correct width
 ```
 
 **Phase 1** — `_drain_idle`: reads frames until a 0.5 s gap, discarding the login banner.
@@ -564,7 +565,7 @@ ANSI escape sequences are stripped from all received text via `ANSI_ESCAPE_RE`.
 
 `_recv_until` enforces a `_RECV_MAX_CHARS` (10 MiB) per-response **character** cap (Unicode code points, not UTF-8 bytes) — if the sentinel is not found before the limit is reached a `RuntimeError` is raised, preventing unbounded memory growth from a misbehaving pod. The parameter is named `max_chars` in the implementation.
 
-> This protocol applies to plain-text PTY providers (RunFlare). Binary-framed providers (Kubernetes) use a different framing mechanism and will require a separate command execution path.
+> This protocol applies to plain-text PTY providers (PlainTTY). Binary-framed providers (Kubernetes) use a different framing mechanism and will require a separate command execution path.
 
 ---
 
@@ -601,7 +602,7 @@ Back-off schedule:
 
 ## 14. Public API Surface
 
-Exported from `podwrangler/__init__.py`:
+Exported from `src/podwrangler/__init__.py`:
 
 | Symbol                     | Kind             | Description                                                   |
 |----------------------------|------------------|---------------------------------------------------------------|
@@ -613,7 +614,7 @@ Exported from `podwrangler/__init__.py`:
 | `PodIdentity`              | frozen dataclass | Canonical K8s-style pod descriptor                            |
 | `WssSchema`                | frozen dataclass | Resolved WebSocket connection specification                   |
 | `ProviderSpec`             | Protocol         | Structural interface all providers must satisfy               |
-| `RunFlareProvider`         | class            | RunFlare plain-text PTY provider                              |
+| `PlainTTYProvider`         | class            | PlainTTY plain-text PTY provider                              |
 | `KubernetesProvider`       | class            | Kubernetes exec API provider (stub)                           |
 | `ConnectionState`          | StrEnum          | Session state values                                          |
 | `PodClientError`           | exception        | Base for all library errors                                   |
@@ -634,16 +635,16 @@ Defined in `consts.py` — all `Final`, none mutable at runtime:
 
 | Constant                  | Value                                                 | Purpose                                                                                                               |
 |---------------------------|-------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------|
-| `DEFAULT_TERMINAL_COLS`   | `220`                                                 | Default terminal width (RunFlare provider default)                                                                    |
+| `DEFAULT_TERMINAL_COLS`   | `220`                                                 | Default terminal width (PlainTTY provider default)                                                                    |
 | `DEFAULT_CONNECT_TIMEOUT` | `15.0` s                                              | `asyncio.timeout` for full connect phase                                                                              |
 | `DEFAULT_COMMAND_TIMEOUT` | `30.0` s                                              | `asyncio.timeout` per `run()` call                                                                                    |
 | `MAX_RECONNECT_ATTEMPTS`  | `3`                                                   | Hard cap on auto-reconnect tries                                                                                      |
 | `RECONNECT_BACKOFF_BASE`  | `2.0`                                                 | Base for exponential back-off (`base ** attempt`)                                                                     |
-| `_BANNER_IDLE_TIMEOUT`    | `0.5` s                                               | Idle gap that ends banner drain (RunFlare Phase 1)                                                                    |
+| `_BANNER_IDLE_TIMEOUT`    | `0.5` s                                               | Idle gap that ends banner drain (PlainTTY Phase 1)                                                                    |
 | `_RECV_MAX_CHARS`         | `10 MiB`                                              | Per-response character cap in `_recv_until` (`max_chars`); raises `RuntimeError` if exceeded                          |
 | `K8S_NAMESPACE_FILE`      | `/run/secrets/kubernetes.io/serviceaccount/namespace` | K8s downward-API namespace file                                                                                       |
 | `ANSI_ESCAPE_RE`          | compiled regex                                        | Strips ANSI/VT100 escape sequences                                                                                    |
-| `RUNFLARE_WSS_RE`         | compiled regex                                        | Validates and extracts `service_id` from RunFlare WSS URL; end-anchored (`$`) to reject URLs with extra path segments |
+| `PLAINTTY_WSS_RE`         | compiled regex                                        | Validates and extracts `service_id` from PlainTTY WSS URL; end-anchored (`$`) to reject URLs with extra path segments |
 
 ---
 
@@ -653,15 +654,15 @@ Defined in `consts.py` — all `Final`, none mutable at runtime:
 |---------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **`ProviderSpec` as a structural Protocol**             | No inheritance required — third-party providers implement the interface without coupling to library internals. `@runtime_checkable` allows `isinstance` checks where needed.                                                                                                              |
 | **`PodIdentity` follows K8s conventions**               | The canonical data model is K8s-native (namespace, pod, container, cluster). Each provider maps its own schema to/from this standard, keeping core logic provider-agnostic.                                                                                                               |
-| **`cols` in `PodIdentity`**                             | Terminal width parsed from a RunFlare URL is stored in `PodIdentity.cols` so that `build_wss_schema` can reproduce the exact same width without mutating provider state. The provider's `self.cols` remains the default for identities constructed without a URL.                         |
-| **`WssSchema.extra` for provider metadata**             | Provider-specific connection data (RunFlare `service_id`, K8s `bearer_token`) lives in `extra` rather than polluting the generic schema. Consumers that need it can access it by knowing the concrete provider type.                                                                      |
+| **`cols` in `PodIdentity`**                             | Terminal width parsed from a PlainTTY URL is stored in `PodIdentity.cols` so that `build_wss_schema` can reproduce the exact same width without mutating provider state. The provider's `self.cols` remains the default for identities constructed without a URL.                         |
+| **`WssSchema.extra` for provider metadata**             | Provider-specific connection data (PlainTTY `service_id`, K8s `bearer_token`) lives in `extra` rather than polluting the generic schema. Consumers that need it can access it by knowing the concrete provider type.                                                                      |
 | **Bearer token in `Authorization` header**              | Kubernetes API servers expect Bearer tokens as HTTP headers, not URL query params. `PodSession._connect_locked` reads `schema.extra["bearer_token"]` and injects it via `additional_headers`.                                                                                             |
 | **Frozen Pydantic models**                              | Immutability prevents accidental mutation of shared config; Pydantic provides schema validation, serialisation, and IDE-friendly type inference out of the box.                                                                                                                           |
 | **Sentinel-based I/O**                                  | Plain-text PTY streams have no framing protocol. Unique random sentinels are the only reliable way to delimit command output and exit codes without modifying the remote shell.                                                                                                           |
 | **Single asyncio lock per session**                     | All state-mutating operations (`connect`, `close`, `run`) acquire `_lock`, preventing concurrent state corruption without requiring external synchronisation.                                                                                                                             |
 | **`run_many` acquires lock per command**                | The lock is re-acquired for each command rather than held for the entire batch. This allows concurrent `run()` or `close()` calls to interleave between commands, avoiding starvation on long batches. Callers that need atomicity across a sequence must manage their own external lock. |
 | **`_reconnect_count` incremented after failure**        | Incrementing after a failed `_connect_locked` call (not before) ensures the count accurately reflects actual network attempts, preventing the "max attempts" error from firing one attempt early.                                                                                         |
-| **Token redacted in logged URLs**                       | `_connect_locked` strips `?token=…` query parameters before passing the URL to the logger, preventing RunFlare credentials from appearing in log files or proxy access logs.                                                                                                              |
+| **Token redacted in logged URLs**                       | `_connect_locked` strips `?token=…` query parameters before passing the URL to the logger, preventing PlainTTY credentials from appearing in log files or proxy access logs.                                                                                                              |
 | **`WssSchema.__repr__` redacts `bearer_token`**         | The K8s Bearer token stored in `WssSchema.extra` is replaced with `***` in `repr` output, preventing accidental credential exposure when schemas are logged or printed.                                                                                                                   |
 | **`WssSchema.model_serializer` redacts `bearer_token`** | Pydantic's default `model_dump()` / `model_dump_json()` would expose the raw token. A `@model_serializer` override replaces `bearer_token` with `***` in all serialised output.                                                                                                           |
 | **`PodCommandError.exit_code` typed `int \| None`**     | `_parse_command_output` returns `None` when the exit-code line is missing or malformed. Typing the exception field as `int \| None` prevents a runtime type violation when `raise_on_error()` constructs the error.                                                                       |
