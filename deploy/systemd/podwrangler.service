@@ -1,0 +1,35 @@
+[Unit]
+Description=PodWrangler REST API
+Documentation=https://github.com/khodaparastan/podwrangler
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=podwrangler
+Group=podwrangler
+WorkingDirectory=/opt/podwrangler
+
+# Load environment overrides from this file (create it to set secrets)
+EnvironmentFile=-/etc/podwrangler/env
+
+Environment=PODWRANGLER_API_HOST=127.0.0.1
+Environment=PODWRANGLER_API_PORT=8000
+Environment=PODWRANGLER_DATABASE_URL=sqlite+aiosqlite:////var/lib/podwrangler/pods.db
+
+ExecStart=/opt/podwrangler/.venv/bin/uvicorn api.main:app \
+    --host ${PODWRANGLER_API_HOST} \
+    --port ${PODWRANGLER_API_PORT} \
+    --workers 1
+
+Restart=on-failure
+RestartSec=5s
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/podwrangler
+
+[Install]
+WantedBy=multi-user.target

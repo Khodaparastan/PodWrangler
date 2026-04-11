@@ -1,0 +1,27 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: podwrangler-api
+  namespace: podwrangler
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    # Uncomment to enable TLS via cert-manager:
+    # cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: podwrangler.example.com   # replace with your domain
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: podwrangler-api
+                port:
+                  name: http
+  # Uncomment to enable TLS:
+  # tls:
+  #   - hosts:
+  #       - podwrangler.example.com
+  #     secretName: podwrangler-tls

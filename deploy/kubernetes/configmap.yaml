@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: podwrangler-config
+  namespace: podwrangler
+data:
+  PODWRANGLER_API_HOST: "0.0.0.0"
+  PODWRANGLER_API_PORT: "8000"
+  # Override PODWRANGLER_DATABASE_URL via the Secret below for PostgreSQL
+  PODWRANGLER_DATABASE_URL: "sqlite+aiosqlite:////data/pods.db"
