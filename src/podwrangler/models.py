@@ -10,16 +10,28 @@ from .providers.base import PodIdentity, ProviderSpec, WssSchema
 
 logger = logging.getLogger(__name__)
 
-# ── Annotated types ──────────────────────────────────────────────────────────
+# ── Annotated scalar aliases ──────────────────────────────────────────────────
 
 NonEmptyStr = Annotated[str, Field(min_length=1)]
 PositiveInt = Annotated[int, Field(gt=0)]
 
 
-# ── Models ───────────────────────────────────────────────────────────────────
+# ── Models ────────────────────────────────────────────────────────────────────
 
 
 class CommandResult(BaseModel):
+    """Immutable result returned by :meth:`PodSession.run`.
+
+    Attributes:
+        command:   The shell command that was executed.
+        output:    Combined stdout + stderr (ANSI-stripped, LF-normalised).
+        exit_code: Exit status reported by the shell, or ``None`` if it could
+                   not be parsed (e.g. the connection dropped mid-command).
+        pod_label: Human-readable label of the pod that ran the command.
+        error:     If the command raised a :exc:`PodClientError` it is stored
+                   here rather than re-raised (used by ``run_many``).
+    """
+
     model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     command: str
@@ -30,13 +42,21 @@ class CommandResult(BaseModel):
 
     @property
     def succeeded(self) -> bool:
+        """``True`` iff ``exit_code == 0``."""
         return self.exit_code == 0
 
     @property
     def failed(self) -> bool:
+        """``True`` iff the command did not exit cleanly."""
         return not self.succeeded
 
     def raise_on_error(self) -> None:
+        """Re-raise the stored exception or raise a new :exc:`PodCommandError`.
+
+        Raises:
+            BaseException:   if ``self.error`` is set.
+            PodCommandError: if ``exit_code != 0`` and ``error`` is ``None``.
+        """
         if self.error is not None:
             raise self.error
         if self.failed:
@@ -54,11 +74,10 @@ class CommandResult(BaseModel):
 class PodEndpoint(BaseModel):
     """Provider-agnostic pod connection endpoint.
 
-    Pairs a canonical ``PodIdentity`` with a ``ProviderSpec`` and an auth
-    token.  All provider-specific details (URL schema, cols, service_id, …)
-    are encapsulated inside the provider; ``PodEndpoint`` itself stays clean.
+    Pairs a canonical :class:`~pod_client.providers.base.PodIdentity` with a
+    :class:`~pod_client.providers.base.ProviderSpec` and an auth token.
 
-    The ``wss_schema`` property is computed on demand by delegating to
+    The :attr:`wss_schema` property is computed on demand by delegating to
     ``provider.build_wss_schema``.
     """
 
@@ -72,22 +91,27 @@ class PodEndpoint(BaseModel):
     @classmethod
     def _strip_and_check_token(cls, v: Any) -> str:
         if isinstance(v, SecretStr):
-            # Already validated — pass through as-is (Pydantic will wrap again).
             return v.get_secret_value()
         if not isinstance(v, str):
             raise PodConfigValidationError("token", v, f"must be str, got {type(v).__name__}")
-        # Allow empty string only when the provider cannot supply a token from
-        # the URL (e.g. KubernetesProvider.parse_url returns "").  Callers that
-        # need a token must supply one explicitly via the constructor.
+        if not v:
+            # Empty tokens are accepted here because some providers (e.g.
+            # KubernetesProvider using in-cluster service-account auth) derive
+            # credentials independently of the URL token.  Callers that require
+            # an explicit token must supply one via the constructor.
+            logger.warning(
+                "PodEndpoint created with an empty token — "
+                "ensure the provider supplies credentials via another mechanism."
+            )
         return v
 
     @classmethod
     def from_url(cls, url: str, provider: ProviderSpec) -> Self:
-        """Parse *url* using *provider* and return a ``PodEndpoint``.
+        """Parse *url* using *provider* and return a :class:`PodEndpoint`.
 
         Args:
             url:      Provider-specific WebSocket URL.
-            provider: The ``ProviderSpec`` instance that owns this URL schema.
+            provider: The :class:`ProviderSpec` instance that owns this URL.
 
         Raises:
             PodURLParseError: if the URL cannot be parsed by *provider*.
@@ -102,7 +126,7 @@ class PodEndpoint(BaseModel):
 
     @property
     def label(self) -> str:
-        """Human-readable label: ``{provider}/{namespace}/{service}/{deployment}/{pod}``."""
+        """``{provider}/{namespace}/{service}/{deployment}/{pod_suffix}``."""
         return f"{self.provider.name}/{self.identity.label}"
 
     def __repr__(self) -> str:
@@ -118,8 +142,8 @@ class PodEndpoint(BaseModel):
 class PodConfig(BaseModel):
     """Resolved pod configuration: endpoint + confirmed namespace.
 
-    Built lazily by ``PodSession`` once the namespace has been detected or
-    supplied by the caller.
+    Built lazily by :class:`~pod_client.session.PodSession` once the
+    namespace has been detected or supplied by the caller.
     """
 
     model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
@@ -138,17 +162,20 @@ class PodConfig(BaseModel):
 
     @property
     def label(self) -> str:
+        """``{provider}/{namespace}/{service}/{deployment}/{pod_suffix}``."""
         identity = self.endpoint.identity
-        svc = (identity.service or identity.pod_name).split("-")[0]
+        # Use the full service name — avoid split("-")[0] which would mangle
+        # hyphenated names such as "my-api" → "my".
+        svc = identity.service or identity.pod_name
         dep = identity.deployment or "<unknown>"
         pod_short = identity.pod_name.rsplit("-", 1)[-1]
         return f"{self.endpoint.provider.name}/{self.namespace}/{svc}/{dep}/{pod_short}"
 
     @property
     def project(self) -> str:
-        """Alias for ``namespace``.
+        """Alias for :attr:`namespace`.
 
-        Some providers (e.g. PlainTTY) use 'project' as a synonym for the
+        Some providers (e.g. PlainTTY) use *project* as a synonym for the
         Kubernetes namespace in their UI and API surface.
         """
         return self.namespace
