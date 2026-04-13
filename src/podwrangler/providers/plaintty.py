@@ -28,13 +28,20 @@ logger = logging.getLogger(__name__)
 def _derive_service(pod_name: str) -> tuple[str, str | None]:
     """Strip the two trailing Kubernetes random suffixes from a pod name.
 
-    Example: ``transport-grm-deploy-5f9db84d4-7d4qx`` → (``transport-grm-deploy``, ``5f9db84d4``)
-    Falls back to the full pod name when the name has fewer than 3 dash-separated
-    parts (i.e. does not follow the standard ``{deployment}-{rs-hash}-{pod-hash}``
-    pattern).
+    Standard K8s pod names follow the pattern::
+
+        {deployment}-{replicaset_hash}-{pod_hash}
+
+    Example:
+        ``transport-grm-deploy-5f9db84d4-7d4qx``
+        → service ``"transport-grm-deploy"``, deployment ``"5f9db84d4"``
+
+    Falls back to the full pod name when there are fewer than 3 dash-separated
+    parts (i.e. the name does not follow the standard naming convention).
 
     Returns:
-        (service, deployment_hash) — deployment_hash is None for non-standard names.
+        ``(service, deployment_hash)`` — *deployment_hash* is ``None`` for
+        non-standard names.
     """
     parts = pod_name.rsplit("-", 2)
     if len(parts) == 3:
@@ -57,38 +64,50 @@ class PlainTTYProvider:
     WebSocket at ``wss://k8s.provider.com/exec/{service_id}/``.
 
     The terminal width (``cols``) is part of PlainTTY's WSS URL schema and
-    is therefore owned by this provider, not by the generic ``PodEndpoint``.
+    is therefore owned by this provider, not by the generic
+    :class:`~pod_client.models.PodEndpoint`.
 
     Args:
-        cols: Terminal width sent in the WSS URL and to ``stty``.
-              Defaults to ``DEFAULT_TERMINAL_COLS`` (220).
+        cols:           Terminal width sent in the WSS URL and via ``stty``.
+                        Defaults to :data:`~pod_client.consts.DEFAULT_TERMINAL_COLS`.
+        banner_timeout: Seconds to wait for the login banner to stop streaming
+                        before proceeding with shell initialisation.  Increase
+                        for slow clusters or high-latency links.
     """
 
     name: str = "plaintty"
 
-    def __init__(self, cols: int = DEFAULT_TERMINAL_COLS) -> None:
+    def __init__(
+        self,
+        cols: int = DEFAULT_TERMINAL_COLS,
+        banner_timeout: float = _BANNER_IDLE_TIMEOUT,
+    ) -> None:
         self.cols = cols
+        self.banner_timeout = banner_timeout
 
-    # ── URL / schema ──────────────────────────────────────────────────────────
+    # ── URL / schema ───────────────────────────────────────────────────────────
 
     def build_wss_schema(self, identity: PodIdentity, token: str) -> WssSchema:
         """Build the PlainTTY WSS URL and schema for *identity* + *token*.
 
-        The ``service_id`` must be present in ``identity.cluster`` (used as
-        the PlainTTY numeric service identifier) or passed via a subclass.
-        Callers that construct a ``PodIdentity`` from ``parse_url`` will
-        always have ``cluster`` set to the string form of the service ID.
+        The ``service_id`` is read from ``identity.cluster`` which stores
+        ``"{host}/{service_id}"`` as populated by :meth:`parse_url`.  When
+        *cluster* contains only a bare service ID (legacy format) the default
+        host ``k8s.provider.com`` is used.
 
         The terminal width is taken from ``identity.cols`` when set (populated
-        by ``parse_url`` from the original URL), falling back to ``self.cols``.
+        by :meth:`parse_url` from the original URL), falling back to
+        ``self.cols``.
+
+        Raises:
+            ValueError: if ``identity.cluster`` is ``None``.
         """
-        cluster = identity.cluster  # PlainTTY stores "host/service_id" in cluster
+        cluster = identity.cluster
         if cluster is None:
             raise ValueError("PlainTTYProvider requires identity.cluster to hold the service_id")
         if "/" in cluster:
             host, service_id = cluster.split("/", 1)
         else:
-            # legacy: cluster holds only service_id, fall back to default host
             host = "k8s.provider.com"
             service_id = cluster
         cols = identity.cols if identity.cols is not None else self.cols
@@ -119,12 +138,10 @@ class PlainTTYProvider:
 
         path_match = PLAINTTY_WSS_RE.match(f"{parsed.scheme}://{parsed.netloc}{parsed.path}")
         if not path_match:
-            raise PodURLParseError(
-                url,
-                "Path must match wss://{host}/exec/{service_id}/",
-            )
-        service_id = path_match.group(1)  # kept as str; stored in cluster
-        host = parsed.netloc  # real host preserved for build_wss_schema
+            raise PodURLParseError(url, "Path must match wss://{host}/exec/{service_id}/")
+
+        service_id = path_match.group(1)
+        host = parsed.netloc
 
         qp = parse_qs(parsed.query)
 
@@ -143,9 +160,7 @@ class PlainTTYProvider:
                 cols = int(cols_raw)
             except ValueError:
                 logger.warning(
-                    "Invalid cols=%r in URL, using default %d",
-                    cols_raw,
-                    self.cols,
+                    "Invalid cols=%r in URL, using default %d", cols_raw, self.cols
                 )
 
         svc, dep = _derive_service(pod_name)
@@ -153,48 +168,65 @@ class PlainTTYProvider:
             pod_name=pod_name,
             service=svc,
             deployment=dep,
-            cluster=f"{host}/{service_id}",  # "host/service_id" stored here
+            cluster=f"{host}/{service_id}",
             cols=cols,
         )
         return identity, token
 
-    # ── Shell lifecycle ───────────────────────────────────────────────────────
+    # ── Shell lifecycle ────────────────────────────────────────────────────────
 
     async def init_shell(self, ws: ClientConnection, schema: WssSchema) -> None:
         """Initialise the PlainTTY PTY shell.
 
-        Phase 1 — drain the login banner (idle timeout).
-        Phase 2 — suppress PS1, disable echo, set terminal width, probe ready.
+        **Phase 1** — drain the login banner (idle timeout).
+
+        **Phase 2** — suppress and export PS1, disable echo, set terminal
+        width, then probe for the ready sentinel.
+
+        Args:
+            ws:     Open WebSocket connection.
+            schema: Resolved :class:`WssSchema` for this endpoint.
         """
         cols = schema.extra.get("cols", self.cols)
 
-        # Phase 1: absorb banner / initial prompt
-        banner = await _drain_idle(ws, _BANNER_IDLE_TIMEOUT)
+        # Phase 1: absorb banner / initial prompt output.
+        banner = await _drain_idle(ws, self.banner_timeout)
         logger.debug("PlainTTY Phase 1 — banner drained (%d chars)", len(banner))
 
-        # Phase 2: atomic init + ready probe
+        # Phase 2: atomic init payload + ready probe.
+        # Use `export PS1=''` so subshells also inherit the suppressed prompt.
         ready_sentinel = f"__READY_{secrets.token_urlsafe(16)}__"
-        init_payload = f"PS1=''\nstty -echo cols {cols}\necho '{ready_sentinel}'\n"
+        init_payload = (
+            f"export PS1=''; "
+            f"stty -echo cols {cols}; "
+            f"echo '{ready_sentinel}'\n"
+        )
         await ws.send(init_payload)
         await _recv_until(ws, ready_sentinel)
         logger.debug(
-            "PlainTTY Phase 2 — shell initialised (PS1 suppressed, echo off, cols=%d)",
-            cols,
+            "PlainTTY Phase 2 — shell initialised (PS1 suppressed, echo off, cols=%d)", cols
         )
 
     async def detect_namespace(
         self, ws: ClientConnection, identity: PodIdentity, schema: WssSchema
     ) -> str:
-        """Detect namespace by reading the K8s downward-API file inside the pod."""
+        """Detect namespace by reading the K8s downward-API file inside the pod.
+
+        Returns ``identity.namespace`` directly if already known, avoiding an
+        unnecessary round-trip.
+
+        Raises:
+            NamespaceDetectionError: if the file cannot be read or is empty.
+        """
         if identity.namespace is not None:
             logger.debug("Namespace already known: %r", identity.namespace)
             return identity.namespace
 
         out_sentinel, exit_sentinel = _make_sentinels()
         cmd = (
-            f"cat {K8S_NAMESPACE_FILE} 2>&1\n"
-            f"echo '{out_sentinel}'\n"
-            f"echo $?\n"
+            f"cat {K8S_NAMESPACE_FILE} 2>&1; "
+            f"echo '{out_sentinel}'; "
+            f"echo $?; "
             f"echo '{exit_sentinel}'\n"
         )
 
@@ -214,14 +246,14 @@ class PlainTTYProvider:
         logger.info("Detected namespace: %r", namespace)
         return namespace
 
-    # ── Pod discovery ─────────────────────────────────────────────────────────
+    # ── Pod discovery ──────────────────────────────────────────────────────────
 
     async def list_pods(self, token: str, **kwargs: Any) -> list[PodIdentity]:
         """Enumerate pods via the PlainTTY REST API.
 
-        Not yet implemented — raises ``NotImplementedError``.
-        Implement by calling the PlainTTY management API with *token* and
-        returning a ``PodIdentity`` per pod.
+        Not yet implemented — raises :exc:`NotImplementedError`.
+        Contribute an implementation that calls the PlainTTY management API
+        with *token* and returns one :class:`PodIdentity` per pod.
         """
         raise NotImplementedError(
             "PlainTTYProvider.list_pods is not yet implemented. "
@@ -229,4 +261,4 @@ class PlainTTYProvider:
         )
 
     def __repr__(self) -> str:
-        return f"PlainTTYProvider(cols={self.cols})"
+        return f"PlainTTYProvider(cols={self.cols}, banner_timeout={self.banner_timeout})"
