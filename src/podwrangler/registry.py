@@ -17,26 +17,32 @@ logger = logging.getLogger(__name__)
 class PodRegistry:
     """Alias-based pod catalogue and session factory.
 
-    Stores ``PodEndpoint`` objects under user-defined aliases and provides
-    convenience methods for session creation and pod discovery.
+    Stores :class:`~pod_client.models.PodEndpoint` objects under user-defined
+    aliases and provides convenience methods for session creation and pod
+    discovery.
 
-    The registry is **provider-agnostic**: endpoints from any provider can
-    coexist in the same registry instance.
+    The registry is **provider-agnostic** — endpoints from any provider can
+    coexist in the same instance.
 
     The registry does **not** own or track sessions — callers manage session
-    lifetimes explicitly via context managers or manual ``connect``/``close``.
+    lifetimes explicitly via context managers or manual
+    :meth:`~pod_client.session.PodSession.connect` /
+    :meth:`~pod_client.session.PodSession.close`.
     """
 
     def __init__(self) -> None:
         self._endpoints: dict[str, PodEndpoint] = {}
 
-    # ── Registration ──────────────────────────────────────────────────────────
+    # ── Registration ───────────────────────────────────────────────────────────
 
     def register(self, alias: str, endpoint: PodEndpoint) -> None:
         """Register *endpoint* under *alias*.
 
         Overwrites any existing registration for the same alias (with a
         warning).
+
+        Raises:
+            ValueError: if *alias* is empty or whitespace-only.
         """
         if not isinstance(alias, str) or not alias.strip():
             raise ValueError(f"alias must be a non-empty string, got {alias!r}")
@@ -51,7 +57,8 @@ class PodRegistry:
         Args:
             alias:    Human-readable name for this pod.
             url:      Provider-specific WebSocket URL.
-            provider: The ``ProviderSpec`` that owns this URL schema.
+            provider: The :class:`~pod_client.providers.base.ProviderSpec`
+                      that owns this URL schema.
         """
         self.register(alias, PodEndpoint.from_url(url, provider))
 
@@ -66,7 +73,7 @@ class PodRegistry:
         ep = self._endpoints.pop(alias)
         logger.info("Unregistered pod %r (%s)", alias, ep.label)
 
-    # ── Lookup ────────────────────────────────────────────────────────────────
+    # ── Lookup ─────────────────────────────────────────────────────────────────
 
     def get_endpoint(self, alias: str) -> PodEndpoint:
         """Return the endpoint registered under *alias*.
@@ -79,14 +86,16 @@ class PodRegistry:
         return self._endpoints[alias]
 
     def get_by_service(self, service: str) -> dict[str, PodEndpoint]:
-        """Return all endpoints whose identity service matches *service*."""
+        """Return all endpoints whose ``identity.service`` matches *service*."""
         return {a: ep for a, ep in self._endpoints.items() if ep.identity.service == service}
 
     def get_by_provider(self, provider_name: str) -> dict[str, PodEndpoint]:
         """Return all endpoints belonging to the named provider."""
-        return {a: ep for a, ep in self._endpoints.items() if ep.provider.name == provider_name}
+        return {
+            a: ep for a, ep in self._endpoints.items() if ep.provider.name == provider_name
+        }
 
-    # ── Session factory ───────────────────────────────────────────────────────
+    # ── Session factory ────────────────────────────────────────────────────────
 
     def session(
         self,
@@ -97,9 +106,12 @@ class PodRegistry:
         auto_reconnect: bool = False,
         insecure: bool = False,
     ) -> PodSession:
-        """Create a fresh ``PodSession`` for the endpoint registered as *alias*.
+        """Create a fresh :class:`~pod_client.session.PodSession` for *alias*.
 
-        The registry does not retain a reference to the returned session.
+        The registry does **not** retain a reference to the returned session.
+
+        Raises:
+            PodNotFoundError: if *alias* is not registered.
         """
         return PodSession(
             self.get_endpoint(alias),
@@ -109,18 +121,24 @@ class PodRegistry:
             insecure=insecure,
         )
 
-    # ── Pod discovery ─────────────────────────────────────────────────────────
+    # ── Pod discovery ──────────────────────────────────────────────────────────
 
     async def list_pods(
         self, provider: ProviderSpec, token: str, **kwargs: Any
     ) -> list[PodIdentity]:
-        """Enumerate pods available via *provider* and register them.
+        """Enumerate pods via *provider* and register each one.
 
         Calls ``provider.list_pods(token, **kwargs)`` to obtain a list of
-        ``PodIdentity`` objects, then registers each one under the alias
-        ``"{provider.name}/{identity.pod_name}"``.
+        :class:`~pod_client.providers.base.PodIdentity` objects, then
+        registers each under the alias ``"{provider.name}/{identity.pod_name}"``.
 
-        Returns the list of discovered ``PodIdentity`` objects.
+        .. note::
+            Re-discovery overwrites existing registrations for the same alias
+            (a warning is emitted per overwritten alias).
+
+        Returns:
+            The list of discovered :class:`~pod_client.providers.base.PodIdentity`
+            objects.
 
         Raises:
             NotImplementedError: if the provider does not support discovery.
@@ -137,14 +155,16 @@ class PodRegistry:
         )
         return identities
 
-    # ── Introspection ─────────────────────────────────────────────────────────
+    # ── Introspection ──────────────────────────────────────────────────────────
 
     @property
     def aliases(self) -> list[str]:
+        """Sorted list of all registered aliases."""
         return sorted(self._endpoints)
 
     @property
     def services(self) -> list[str]:
+        """Sorted list of distinct ``identity.service`` values in the registry."""
         return sorted(
             {ep.identity.service for ep in self._endpoints.values() if ep.identity.service}
         )

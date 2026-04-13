@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import logging
 import re as _re
 import ssl
@@ -28,11 +27,7 @@ from .exceptions import (
 )
 from .models import CommandResult, PodConfig, PodEndpoint
 from .providers.base import ProviderSpec, WssSchema
-from .utils import (
-    _make_sentinels,
-    _parse_command_output,
-    _recv_until,
-)
+from .utils import _make_sentinels, _parse_command_output, _recv_until
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +35,9 @@ logger = logging.getLogger(__name__)
 class PodSession:
     """Async WebSocket session for executing commands inside a Kubernetes pod.
 
-    ``PodSession`` is provider-agnostic: all transport-specific behaviour
-    (URL construction, shell initialisation, namespace detection) is
-    delegated to ``endpoint.provider``.
+    :class:`PodSession` is provider-agnostic: all transport-specific behaviour
+    (URL construction, shell initialisation, namespace detection) is delegated
+    to ``endpoint.provider``.
 
     Usage::
 
@@ -50,6 +45,12 @@ class PodSession:
         endpoint = PodEndpoint.from_url(wss_url, provider)
         async with PodSession(endpoint) as s:
             result = await s.run("ls -la")
+
+    Thread / task safety
+    --------------------
+    All public methods acquire ``self._lock`` before mutating state.
+    Concurrent :meth:`run` calls are serialised — the remote shell is
+    **stateful**, so interleaving is intentional and documented.
     """
 
     __slots__ = (
@@ -85,12 +86,14 @@ class PodSession:
         self._namespace_override: str | None = namespace
         self._namespace: str | None = namespace
         self._ws: ClientConnection | None = None
-        self._ws_ctx: ws_connect | None = None
+        self._ws_ctx: ClientConnection | None = None
         self._wss_schema: WssSchema | None = None
-        self._state = ConnectionState.DISCONNECTED
-        self._reconnect_count = 0
+        self._state: ConnectionState = ConnectionState.DISCONNECTED
+        self._reconnect_count: int = 0
         self._log = logger.getChild(endpoint.label)
-        self._lock = asyncio.Lock()
+        self._lock: asyncio.Lock = asyncio.Lock()
+
+    # ── Alternate constructors ─────────────────────────────────────────────────
 
     async def __aenter__(self) -> Self:
         await self.connect()
@@ -110,15 +113,15 @@ class PodSession:
         auto_reconnect: bool = False,
         insecure: bool = False,
     ) -> Self:
-        """Construct a ``PodSession`` by parsing *url* with *provider*.
+        """Construct a :class:`PodSession` by parsing *url* with *provider*.
 
         Args:
-            url:      Provider-specific WebSocket URL.
-            provider: The ``ProviderSpec`` that owns this URL schema.
-            auto_reconnect: Whether to automatically reconnect on disconnect.
-            connect_timeout: Timeout for initial connection attempt.
-            namespace: Namespace override for the session.
-            insecure: Skip TLS certificate verification.
+            url:             Provider-specific WebSocket URL.
+            provider:        The :class:`ProviderSpec` that owns this URL.
+            namespace:       Namespace override — skips auto-detection.
+            connect_timeout: Timeout for the initial connection attempt.
+            auto_reconnect:  Automatically reconnect on unexpected disconnect.
+            insecure:        Skip TLS certificate verification.
         """
         return cls(
             PodEndpoint.from_url(url, provider),
@@ -128,50 +131,77 @@ class PodSession:
             insecure=insecure,
         )
 
-    # ── Properties ────────────────────────────────────────────────────────────
+    # ── Properties ─────────────────────────────────────────────────────────────
+
+    @property
+    def state(self) -> ConnectionState:
+        """Current lifecycle state of this session."""
+        return self._state
 
     @property
     def namespace(self) -> str | None:
+        """Resolved Kubernetes namespace, or ``None`` if not yet connected."""
         return self._namespace
 
     @property
     def config(self) -> PodConfig | None:
+        """Resolved :class:`PodConfig`, or ``None`` if namespace is unknown."""
         if self._namespace is None:
             return None
         return PodConfig(endpoint=self.endpoint, namespace=self._namespace)
 
     @property
     def is_connected(self) -> bool:
+        """``True`` iff the session is in :attr:`ConnectionState.CONNECTED`."""
         return self._state is ConnectionState.CONNECTED and self._ws is not None
 
-    # ── Connection lifecycle ──────────────────────────────────────────────────
+    # ── Connection lifecycle ───────────────────────────────────────────────────
 
     async def connect(self) -> None:
+        """Open the WebSocket connection and initialise the remote shell.
+
+        Idempotent: a second call while already connected emits a warning and
+        returns immediately.
+
+        Raises:
+            PodConnectionError:      on network / TLS / timeout failure.
+            NamespaceDetectionError: if namespace auto-detection fails.
+            PodNotConnectedError:    if the session is ``CLOSED`` and
+                                     ``auto_reconnect=False``.
+        """
         async with self._lock:
             await self._connect_locked()
 
-    async def _connect_locked(self) -> None:
+    async def _connect_locked(self) -> None:  # noqa: C901 — complexity justified
+        """Internal connect; must be called with ``self._lock`` held."""
         if self._state is ConnectionState.CONNECTED:
             self._log.warning("Already connected — ignoring connect()")
             return
-        # CLOSED → CONNECTING only allowed when auto_reconnect=True.
+
+        if self._state in (ConnectionState.CONNECTING, ConnectionState.RECONNECTING):
+            # Should not happen in normal flow (lock prevents re-entry), but
+            # guard against future refactors that might call this recursively.
+            raise PodConnectionError(self.endpoint.label, "Connect called during active attempt")
+
+        if self._state in (ConnectionState.CLOSING,):
+            raise PodConnectionError(self.endpoint.label, "Cannot connect while closing")
+
+        # CLOSED → new connection only allowed when auto_reconnect=True.
         if self._state is ConnectionState.CLOSED and not self.auto_reconnect:
             raise PodNotConnectedError(self.endpoint.label)
 
         self._state = ConnectionState.CONNECTING
 
-        # Resolve the WSS schema once per connect attempt.
+        # Resolve WSS schema; redact token from log output.
         schema = self.endpoint.wss_schema
-        # Redact any token query-parameter from the logged URL to avoid
-        # credential leakage in log files (e.g. PlainTTY ?token=…).
-        _safe_url = _re.sub(r"([?&]token=)[^&]+", r"\1***", schema.url)
-        self._log.info("Connecting to %s", _safe_url)
+        safe_url = _re.sub(r"([?&]token=)[^&]+", r"\1***", schema.url)
+        self._log.info("Connecting to %s", safe_url)
 
-        # Build ws_connect kwargs — pass sub-protocols if the provider needs them.
         ws_kwargs: dict[str, Any] = {}
         if schema.subprotocols:
             ws_kwargs["subprotocols"] = list(schema.subprotocols)
-        # K8s Bearer token goes in the Authorization header, not the URL.
+
+        # K8s Bearer token is sent as an Authorization header, never in the URL.
         bearer = schema.extra.get("bearer_token")
         if bearer:
             ws_kwargs.setdefault("additional_headers", {})["Authorization"] = f"Bearer {bearer}"
@@ -182,7 +212,7 @@ class PodSession:
             _ssl_ctx.verify_mode = ssl.CERT_NONE
             ws_kwargs["ssl"] = _ssl_ctx
 
-        ws_ctx = ws_connect(schema.url, **ws_kwargs)
+        ws_ctx: ClientConnection = ws_connect(schema.url, **ws_kwargs)
         ws: ClientConnection | None = None
         provider = self.endpoint.provider
 
@@ -190,10 +220,10 @@ class PodSession:
             async with asyncio.timeout(self.connect_timeout):
                 ws = await ws_ctx.__aenter__()
 
-                # Provider-specific shell initialisation.
+                # Provider-specific shell initialisation (banner drain, PS1 setup, …).
                 await provider.init_shell(ws, schema)
 
-                # Namespace resolution.
+                # Namespace resolution — use override when supplied.
                 if self._namespace_override is not None:
                     namespace: str = self._namespace_override
                     self._log.debug("Using supplied namespace %r", namespace)
@@ -201,21 +231,21 @@ class PodSession:
                     namespace = await provider.detect_namespace(ws, self.endpoint.identity, schema)
 
         except BaseException as exc:
+            # Ensure the underlying socket is closed before re-raising.
             if ws is not None:
                 try:
                     await ws_ctx.__aexit__(*sys.exc_info())
                 except Exception:
                     self._log.debug(
-                        "Suppressed secondary error during WS cleanup",
-                        exc_info=True,
+                        "Suppressed secondary error during WS cleanup", exc_info=True
                     )
 
             self._state = ConnectionState.CLOSED
             self._ws = None
             self._ws_ctx = None
             self._wss_schema = None
-            # Reset namespace to the caller-supplied override so that a stale
-            # detected value is never visible on a CLOSED session (issue 5.2).
+            # Reset namespace to caller-supplied override so a stale detected
+            # value is never visible on a CLOSED session.
             self._namespace = self._namespace_override
 
             if isinstance(exc, NamespaceDetectionError):
@@ -226,7 +256,9 @@ class PodSession:
                     f"Connection timed out after {self.connect_timeout}s",
                 ) from exc
             if isinstance(exc, (OSError, WebSocketException)):
-                raise PodConnectionError(self.endpoint.label, f"Network error: {exc}") from exc
+                raise PodConnectionError(
+                    self.endpoint.label, f"Network error: {exc}"
+                ) from exc
             raise
 
         self._ws = ws
@@ -242,10 +274,15 @@ class PodSession:
         )
 
     async def close(self) -> None:
+        """Gracefully close the WebSocket connection.
+
+        Idempotent — safe to call on an already-closed session.
+        """
         async with self._lock:
             await self._close_locked()
 
     async def _close_locked(self) -> None:
+        """Internal close; must be called with ``self._lock`` held."""
         if self._state in (ConnectionState.CLOSING, ConnectionState.CLOSED):
             return
 
@@ -266,9 +303,17 @@ class PodSession:
         self._state = ConnectionState.CLOSED
         self._log.info("Connection closed")
 
-    # ── Reconnection ──────────────────────────────────────────────────────────
+    # ── Reconnection ───────────────────────────────────────────────────────────
 
     async def _ensure_connected_locked(self) -> None:
+        """Assert connected state, reconnecting if ``auto_reconnect=True``.
+
+        Must be called with ``self._lock`` held.
+
+        Raises:
+            PodNotConnectedError: if not connected and ``auto_reconnect=False``.
+            PodConnectionError:   if max reconnect attempts are exceeded.
+        """
         if self.is_connected:
             return
 
@@ -282,20 +327,24 @@ class PodSession:
             )
 
         attempt = self._reconnect_count + 1
+        self._state = ConnectionState.RECONNECTING
         self._log.warning("Reconnecting (attempt %d/%d)…", attempt, MAX_RECONNECT_ATTEMPTS)
 
+        # Exponential backoff: no delay on first attempt, then 2^n seconds.
         if self._reconnect_count > 0:
-            await asyncio.sleep(RECONNECT_BACKOFF_BASE**self._reconnect_count)
+            delay = RECONNECT_BACKOFF_BASE**self._reconnect_count
+            self._log.debug("Backoff %.1fs before attempt %d", delay, attempt)
+            await asyncio.sleep(delay)
 
         # Increment *after* a failed attempt so the count reflects actual
-        # network calls made, not calls attempted (fixes off-by-one, issue 2.5).
+        # failed network calls, not calls attempted (avoids off-by-one).
         try:
             await self._connect_locked()
         except Exception:
             self._reconnect_count += 1
             raise
 
-    # ── Command execution ─────────────────────────────────────────────────────
+    # ── Command execution ──────────────────────────────────────────────────────
 
     async def run(
         self,
@@ -304,12 +353,26 @@ class PodSession:
         timeout: float = DEFAULT_COMMAND_TIMEOUT,
         check: bool = False,
     ) -> CommandResult:
+        """Execute *command* inside the pod shell and return the result.
+
+        Args:
+            command: Shell command string (passed verbatim to the remote shell).
+            timeout: Maximum seconds to wait for the command to complete.
+            check:   If ``True``, raise :exc:`PodCommandError` on non-zero exit.
+
+        Returns:
+            :class:`CommandResult` with output, exit code, and metadata.
+
+        Raises:
+            PodNotConnectedError:    if the session is not connected.
+            PodCommandTimeoutError:  if *timeout* is exceeded.
+            PodConnectionError:      on WebSocket / network errors.
+            PodCommandError:         if *check* is ``True`` and exit code ≠ 0.
+        """
         async with self._lock:
             await self._ensure_connected_locked()
             pod_label = self.config.label if self.config else self.endpoint.label
-            return await self._run_locked(
-                command, timeout=timeout, check=check, pod_label=pod_label
-            )
+            return await self._run_locked(command, timeout=timeout, check=check, pod_label=pod_label)
 
     async def _run_locked(
         self,
@@ -319,26 +382,30 @@ class PodSession:
         check: bool = False,
         pod_label: str,
     ) -> CommandResult:
+        """Execute *command*; must be called with ``self._lock`` held."""
         if not command.strip():
             self._log.warning("Empty command — returning empty result")
-            return CommandResult(
-                command=command,
-                output="",
-                exit_code=0,
-                pod_label=pod_label,
-            )
+            return CommandResult(command=command, output="", exit_code=0, pod_label=pod_label)
 
         if self._ws is None:
             raise PodNotConnectedError(self.endpoint.label)
 
         out_sentinel, exit_sentinel = _make_sentinels()
-        wrapped = f"{command} 2>&1\necho '{out_sentinel}'\necho $?\necho '{exit_sentinel}'\n"
+
+        # Build a single-line chain to prevent PTY line-buffering from sending
+        # the echo statements before the main command finishes.
+        wrapped = (
+            f"{command} 2>&1; "
+            f"echo '{out_sentinel}'; "
+            f"echo $?; "
+            f"echo '{exit_sentinel}'\n"
+        )
 
         self._log.debug("run: %r", command)
 
         try:
             async with asyncio.timeout(timeout):
-                await self._ws.send(wrapped)  # send-side timeout covered by outer asyncio.timeout
+                await self._ws.send(wrapped)
                 raw = await _recv_until(self._ws, exit_sentinel)
 
         except TimeoutError as exc:
@@ -369,28 +436,24 @@ class PodSession:
         check: bool = False,
         stop_on_error: bool = False,
     ) -> list[CommandResult]:
-        """Run *commands* sequentially, returning one ``CommandResult`` per command.
+        """Run *commands* sequentially, returning one :class:`CommandResult` each.
 
         .. note::
-            **Non-atomic**: the lock is acquired per command, not for the whole
-            batch.  Between commands another coroutine may acquire the lock and
-            run its own command, interleaving with this sequence.  Because the
-            remote shell is stateful (working directory, environment variables),
-            callers must not rely on isolation between commands in a batch when
-            concurrent ``run()`` calls are possible.
+            **Non-atomic batch**: the lock is acquired *per command*, not for
+            the entire sequence.  Between commands another coroutine may
+            interleave.  Because the remote shell is stateful (working
+            directory, environment variables), callers must not rely on
+            isolation when concurrent ``run()`` calls are possible.
 
         Args:
-            commands:      Ordered sequence of shell commands to execute.
+            commands:      Ordered sequence of shell commands.
             timeout_each:  Per-command timeout in seconds.
-            check:         If ``True``, raise ``PodCommandError`` on the first
-                           non-zero exit code (takes priority over
-                           *stop_on_error*).
-            stop_on_error: If ``True``, re-raise the first ``PodClientError``
-                           and abort the batch.  If ``False`` (default), errors
-                           are captured into ``CommandResult.error`` and
-                           execution continues.  When *check* is also ``True``
-                           a non-zero exit raises immediately regardless of this
-                           flag.
+            check:         Raise :exc:`PodCommandError` on first non-zero exit
+                           (takes priority over *stop_on_error*).
+            stop_on_error: Re-raise the first :exc:`PodClientError` and abort
+                           the batch.  When ``False`` (default) errors are
+                           captured into :attr:`CommandResult.error` and
+                           execution continues.
         """
         results: list[CommandResult] = []
         total = len(commands)
@@ -407,9 +470,7 @@ class PodSession:
                 except PodClientError as exc:
                     if stop_on_error:
                         self._log.warning(
-                            "Stopping run_many at command %d/%d due to error",
-                            idx,
-                            total,
+                            "Stopping run_many at command %d/%d due to error", idx, total
                         )
                         raise
                     self._log.error("run_many [%d/%d] failed (captured): %s", idx, total, exc)
@@ -423,6 +484,8 @@ class PodSession:
             results.append(result)
 
         return results
+
+    # ── Dunder ─────────────────────────────────────────────────────────────────
 
     def __repr__(self) -> str:
         ns = self._namespace or "<unresolved>"
