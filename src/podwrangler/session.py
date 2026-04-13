@@ -236,9 +236,7 @@ class PodSession:
                 try:
                     await ws_ctx.__aexit__(*sys.exc_info())
                 except Exception:
-                    self._log.debug(
-                        "Suppressed secondary error during WS cleanup", exc_info=True
-                    )
+                    self._log.debug("Suppressed secondary error during WS cleanup", exc_info=True)
 
             self._state = ConnectionState.CLOSED
             self._ws = None
@@ -256,9 +254,7 @@ class PodSession:
                     f"Connection timed out after {self.connect_timeout}s",
                 ) from exc
             if isinstance(exc, (OSError, WebSocketException)):
-                raise PodConnectionError(
-                    self.endpoint.label, f"Network error: {exc}"
-                ) from exc
+                raise PodConnectionError(self.endpoint.label, f"Network error: {exc}") from exc
             raise
 
         self._ws = ws
@@ -372,7 +368,9 @@ class PodSession:
         async with self._lock:
             await self._ensure_connected_locked()
             pod_label = self.config.label if self.config else self.endpoint.label
-            return await self._run_locked(command, timeout=timeout, check=check, pod_label=pod_label)
+            return await self._run_locked(
+                command, timeout=timeout, check=check, pod_label=pod_label
+            )
 
     async def _run_locked(
         self,
@@ -394,12 +392,7 @@ class PodSession:
 
         # Build a single-line chain to prevent PTY line-buffering from sending
         # the echo statements before the main command finishes.
-        wrapped = (
-            f"{command} 2>&1; "
-            f"echo '{out_sentinel}'; "
-            f"echo $?; "
-            f"echo '{exit_sentinel}'\n"
-        )
+        wrapped = f"{command} 2>&1; echo '{out_sentinel}'; echo $?; echo '{exit_sentinel}'\n"
 
         self._log.debug("run: %r", command)
 

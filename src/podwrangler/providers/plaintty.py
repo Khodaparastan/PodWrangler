@@ -111,10 +111,7 @@ class PlainTTYProvider:
             host = "k8s.provider.com"
             service_id = cluster
         cols = identity.cols if identity.cols is not None else self.cols
-        url = (
-            f"wss://{host}/exec/{service_id}/"
-            f"?token={token}&cols={cols}&pod={identity.pod_name}"
-        )
+        url = f"wss://{host}/exec/{service_id}/?token={token}&cols={cols}&pod={identity.pod_name}"
         return WssSchema(
             url=url,
             is_binary_framed=False,
@@ -159,9 +156,7 @@ class PlainTTYProvider:
             try:
                 cols = int(cols_raw)
             except ValueError:
-                logger.warning(
-                    "Invalid cols=%r in URL, using default %d", cols_raw, self.cols
-                )
+                logger.warning("Invalid cols=%r in URL, using default %d", cols_raw, self.cols)
 
         svc, dep = _derive_service(pod_name)
         identity = PodIdentity(
@@ -196,11 +191,7 @@ class PlainTTYProvider:
         # Phase 2: atomic init payload + ready probe.
         # Use `export PS1=''` so subshells also inherit the suppressed prompt.
         ready_sentinel = f"__READY_{secrets.token_urlsafe(16)}__"
-        init_payload = (
-            f"export PS1=''; "
-            f"stty -echo cols {cols}; "
-            f"echo '{ready_sentinel}'\n"
-        )
+        init_payload = f"export PS1=''; stty -echo cols {cols}; echo '{ready_sentinel}'\n"
         await ws.send(init_payload)
         await _recv_until(ws, ready_sentinel)
         logger.debug(

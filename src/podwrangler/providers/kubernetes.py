@@ -160,21 +160,14 @@ class KubernetesProvider:
             ValueError: if ``identity.namespace`` is not set.
         """
         if not identity.namespace:
-            raise ValueError(
-                "KubernetesProvider requires identity.namespace to build the URL"
-            )
+            raise ValueError("KubernetesProvider requires identity.namespace to build the URL")
 
         scheme = "wss" if self.use_tls else "ws"
-        path = (
-            f"/api/v1/namespaces/{identity.namespace}"
-            f"/pods/{identity.pod_name}/exec"
-        )
+        path = f"/api/v1/namespaces/{identity.namespace}/pods/{identity.pod_name}/exec"
 
         # K8s exec API uses repeated `command` query params — one per argument.
         # urlencode with a list of (key, value) tuples preserves duplicates.
-        cmd_pairs: list[tuple[str, str]] = [
-            ("command", part) for part in self.shell_cmd
-        ]
+        cmd_pairs: list[tuple[str, str]] = [("command", part) for part in self.shell_cmd]
         exec_params: list[tuple[str, str]] = [
             ("stdin", "true"),
             ("stdout", "true"),
@@ -263,8 +256,8 @@ class KubernetesProvider:
         identity = PodIdentity(
             pod_name=pod_name,
             namespace=namespace,
-            container=container or None,   # normalise empty string → None
-            cluster=parsed.netloc,          # API server host stored in cluster
+            container=container or None,  # normalise empty string → None
+            cluster=parsed.netloc,  # API server host stored in cluster
         )
         # Token is transmitted as a header for K8s; not recoverable from URL.
         return identity, ""

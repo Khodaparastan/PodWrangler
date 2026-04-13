@@ -91,9 +91,7 @@ class PodRegistry:
 
     def get_by_provider(self, provider_name: str) -> dict[str, PodEndpoint]:
         """Return all endpoints belonging to the named provider."""
-        return {
-            a: ep for a, ep in self._endpoints.items() if ep.provider.name == provider_name
-        }
+        return {a: ep for a, ep in self._endpoints.items() if ep.provider.name == provider_name}
 
     # ── Session factory ────────────────────────────────────────────────────────
 
