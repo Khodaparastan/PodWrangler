@@ -43,17 +43,19 @@ PodRegistry          ← alias catalogue & session factory
 
 ### `PlainTTYProvider`
 
-Connects to PlainTTY's plain-text PTY WebSocket streaming service at `wss://k8sProvider.com/exec/{service_id}/`.
+Connects to PlainTTY's plain-text PTY WebSocket streaming service at
+`wss://k8s.provider.com/exec/{service_id}/`.
 
 ```python
-provider = pw.PlainTTYProvider(cols=220)   # cols defaults to 220
+provider = pw.PlainTTYProvider(cols=220, banner_timeout=0.5)
 ```
 
 **Constructor args:**
 
-| Arg    | Type  | Default | Description                                      |
-|--------|-------|---------|--------------------------------------------------|
-| `cols` | `int` | `220`   | Terminal width sent in the WSS URL and to `stty` |
+| Arg              | Type    | Default | Description                                                              |
+|------------------|---------|---------|--------------------------------------------------------------------------|
+| `cols`           | `int`   | `220`   | Terminal width sent in the WSS URL and to `stty`                         |
+| `banner_timeout` | `float` | `0.5`   | Seconds to wait for the login banner to stop before shell initialisation |
 
 **`provider.name`** → `"plaintty"`
 
@@ -69,17 +71,19 @@ Connects directly to the Kubernetes API server exec endpoint using binary-framed
 provider = pw.KubernetesProvider(
     host="k8s.example.com:6443",
     use_tls=True,           # default: True (wss://)
+    tty=True,  # default: True (merge stdout/stderr)
     shell_cmd=["/bin/sh"],  # default: ["/bin/sh"]
 )
 ```
 
 **Constructor args:**
 
-| Arg         | Type        | Default       | Description                             |
-|-------------|-------------|---------------|-----------------------------------------|
-| `host`      | `str`       | required      | API server hostname (and optional port) |
-| `use_tls`   | `bool`      | `True`        | Use `wss://` (True) or `ws://` (False)  |
-| `shell_cmd` | `list[str]` | `["/bin/sh"]` | Shell command invoked via exec          |
+| Arg         | Type        | Default       | Description                                                            |
+|-------------|-------------|---------------|------------------------------------------------------------------------|
+| `host`      | `str`       | required      | API server hostname (and optional port)                                |
+| `use_tls`   | `bool`      | `True`        | Use `wss://` (True) or `ws://` (False)                                 |
+| `tty`       | `bool`      | `True`        | Request a PTY; when `True` stdout and stderr are merged into channel 1 |
+| `shell_cmd` | `list[str]` | `["/bin/sh"]` | Shell command invoked via exec                                         |
 
 **`provider.name`** → `"kubernetes"`
 
@@ -210,6 +214,7 @@ session = pw.PodSession(
     namespace="production",      # optional override; auto-detected if omitted
     connect_timeout=15.0,        # default: 15.0 seconds
     auto_reconnect=False,        # default: False
+    insecure=False,  # default: False — skip TLS cert verification
 )
 
 # Option 2 — parse URL directly
@@ -219,6 +224,7 @@ session = pw.PodSession.from_url(
     namespace=None,
     connect_timeout=15.0,
     auto_reconnect=False,
+    insecure=False,
 )
 ```
 
@@ -246,11 +252,13 @@ finally:
 | Property                  | Type                | Description                                              |
 |---------------------------|---------------------|----------------------------------------------------------|
 | `session.endpoint`        | `PodEndpoint`       | The endpoint this session connects to                    |
+| `session.state`           | `ConnectionState`   | Current lifecycle state of this session                  |
 | `session.namespace`       | `str \| None`       | Detected or overridden namespace (`None` before connect) |
 | `session.config`          | `PodConfig \| None` | Full config once namespace is known                      |
 | `session.is_connected`    | `bool`              | `True` when state is `CONNECTED` and socket is open      |
 | `session.connect_timeout` | `float`             | Timeout for the connect phase                            |
 | `session.auto_reconnect`  | `bool`              | Whether to auto-reconnect on disconnection               |
+| `session.insecure`        | `bool`              | Whether TLS certificate verification is skipped          |
 
 ### Methods
 
@@ -406,7 +414,8 @@ pods = registry.get_by_provider("plaintty")
 
 ### Session Factory
 
-#### `registry.session(alias, *, namespace=None, connect_timeout=15.0, auto_reconnect=False) → PodSession`
+####
+`registry.session(alias, *, namespace=None, connect_timeout=15.0, auto_reconnect=False, insecure=False) → PodSession`
 
 Create a fresh `PodSession` for the registered alias.
 
@@ -450,6 +459,7 @@ from podwrangler import ConnectionState
 
 ConnectionState.DISCONNECTED  # initial state
 ConnectionState.CONNECTING    # connect() in progress
+ConnectionState.RECONNECTING  # auto-reconnect in progress
 ConnectionState.CONNECTED     # ready to run commands
 ConnectionState.CLOSING       # close() in progress
 ConnectionState.CLOSED        # connection closed

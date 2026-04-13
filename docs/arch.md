@@ -158,6 +158,7 @@ classDiagram
         +str pod_name
         +str|None namespace
         +str|None service
+        +str|None deployment
         +str|None container
         +str|None cluster
         +int|None cols
@@ -165,16 +166,18 @@ classDiagram
     }
 ```
 
-`PodIdentity` is a **frozen dataclass** following standard Kubernetes conventions:
+`PodIdentity` is a **frozen Pydantic `BaseModel`** following standard Kubernetes
+conventions:
 
-| Field       | K8s concept             | PlainTTY mapping              | K8s direct mapping      |
-|-------------|-------------------------|-------------------------------|-------------------------|
-| `pod_name`  | Pod name                | `pod` query param             | path segment            |
-| `namespace` | Namespace               | detected at runtime           | path segment            |
-| `service`   | Deployment name         | derived via `_derive_service` | derived                 |
-| `container` | Container name          | N/A (single container)        | `container` query param |
-| `cluster`   | API server / cluster ID | PlainTTY `service_id`         | API server host         |
-| `cols`      | Terminal width hint     | parsed from URL `cols=` param | N/A                     |
+| Field        | K8s concept             | PlainTTY mapping               | K8s direct mapping      |
+|--------------|-------------------------|--------------------------------|-------------------------|
+| `pod_name`   | Pod name                | `pod` query param              | path segment            |
+| `namespace`  | Namespace               | detected at runtime            | path segment            |
+| `service`    | Deployment name         | derived via `_derive_service`  | derived                 |
+| `deployment` | ReplicaSet hash         | derived via `_derive_service`  | derived                 |
+| `container`  | Container name          | N/A (single container)         | `container` query param |
+| `cluster`    | API server / cluster ID | PlainTTY `{host}/{service_id}` | API server host         |
+| `cols`       | Terminal width hint     | parsed from URL `cols=` param  | N/A                     |
 
 ### 4.2 `WssSchema` — resolved connection spec
 
@@ -367,7 +370,8 @@ stateDiagram-v2
     [*] --> DISCONNECTED : __init__
 
     DISCONNECTED --> CONNECTING : connect()
-    CLOSED --> CONNECTING : connect() [auto_reconnect=True only]
+    CLOSED --> RECONNECTING: run() [auto_reconnect=True]
+    RECONNECTING --> CONNECTING: _connect_locked()
 
     CONNECTING --> CONNECTED : WebSocket open\n+ provider.init_shell\n+ namespace resolved
     CONNECTING --> CLOSED : any error during connect
@@ -378,11 +382,16 @@ stateDiagram-v2
     CLOSED --> [*]
 ```
 
-`ConnectionState` is a `StrEnum` with values: `disconnected`, `connecting`, `connected`, `closing`, `closed`.
+`ConnectionState` is a `StrEnum` with values: `disconnected`, `connecting`,
+`reconnecting`, `connected`, `closing`, `closed`.
 
 `is_connected` is `True` only when state is `CONNECTED` **and** `_ws is not None`.
 
 Calling `connect()` manually from `CLOSED` state without `auto_reconnect=True` raises `PodNotConnectedError`. Use a fresh `PodSession` instance to reconnect after an explicit `close()`.
+
+The `RECONNECTING` state is entered by `_ensure_connected_locked` when
+`auto_reconnect=True` and the session is not connected. It transitions to `CONNECTING`
+when the actual connection attempt begins.
 
 ---
 
@@ -425,6 +434,7 @@ sequenceDiagram
 | `namespace`       | `str \| None` | `None`   | Override provider namespace detection           |
 | `connect_timeout` | `float`       | `15.0` s | Timeout for the entire connect phase            |
 | `auto_reconnect`  | `bool`        | `False`  | Reconnect on next `run()` if disconnected       |
+| `insecure`        | `bool`        | `False`  | Skip TLS certificate verification               |
 
 ### `PodSession.from_url`
 
@@ -604,28 +614,28 @@ Back-off schedule:
 
 Exported from `src/podwrangler/__init__.py`:
 
-| Symbol                     | Kind             | Description                                                   |
-|----------------------------|------------------|---------------------------------------------------------------|
-| `PodSession`               | class            | Async WebSocket session; primary entry point                  |
-| `PodRegistry`              | class            | Alias-based pod catalogue and session factory                 |
-| `PodEndpoint`              | Pydantic model   | Immutable connection parameters (identity + provider + token) |
-| `PodConfig`                | Pydantic model   | Endpoint + resolved namespace                                 |
-| `CommandResult`            | Pydantic model   | Result of a single command execution                          |
-| `PodIdentity`              | frozen dataclass | Canonical K8s-style pod descriptor                            |
-| `WssSchema`                | frozen dataclass | Resolved WebSocket connection specification                   |
-| `ProviderSpec`             | Protocol         | Structural interface all providers must satisfy               |
-| `PlainTTYProvider`         | class            | PlainTTY plain-text PTY provider                              |
-| `KubernetesProvider`       | class            | Kubernetes exec API provider (stub)                           |
-| `ConnectionState`          | StrEnum          | Session state values                                          |
-| `PodClientError`           | exception        | Base for all library errors                                   |
-| `PodNotFoundError`         | exception        | Unknown alias in registry                                     |
-| `PodConnectionError`       | exception        | WebSocket / network failure                                   |
-| `PodNotConnectedError`     | exception        | Operation on disconnected session                             |
-| `PodCommandError`          | exception        | Non-zero exit code (when `check=True`)                        |
-| `PodCommandTimeoutError`   | exception        | Command exceeded timeout                                      |
-| `PodConfigValidationError` | exception        | Invalid model field value                                     |
-| `PodURLParseError`         | exception        | Malformed provider WSS URL                                    |
-| `NamespaceDetectionError`  | exception        | Could not resolve K8s namespace                               |
+| Symbol                     | Kind           | Description                                                   |
+|----------------------------|----------------|---------------------------------------------------------------|
+| `PodSession`               | class          | Async WebSocket session; primary entry point                  |
+| `PodRegistry`              | class          | Alias-based pod catalogue and session factory                 |
+| `PodEndpoint`              | Pydantic model | Immutable connection parameters (identity + provider + token) |
+| `PodConfig`                | Pydantic model | Endpoint + resolved namespace                                 |
+| `CommandResult`            | Pydantic model | Result of a single command execution                          |
+| `PodIdentity`              | Pydantic model | Canonical K8s-style pod descriptor                            |
+| `WssSchema`                | Pydantic model | Resolved WebSocket connection specification                   |
+| `ProviderSpec`             | Protocol       | Structural interface all providers must satisfy               |
+| `PlainTTYProvider`         | class          | PlainTTY plain-text PTY provider                              |
+| `KubernetesProvider`       | class          | Kubernetes exec API provider (stub)                           |
+| `ConnectionState`          | StrEnum        | Session state values                                          |
+| `PodClientError`           | exception      | Base for all library errors                                   |
+| `PodNotFoundError`         | exception      | Unknown alias in registry                                     |
+| `PodConnectionError`       | exception      | WebSocket / network failure                                   |
+| `PodNotConnectedError`     | exception      | Operation on disconnected session                             |
+| `PodCommandError`          | exception      | Non-zero exit code (when `check=True`)                        |
+| `PodCommandTimeoutError`   | exception      | Command exceeded timeout                                      |
+| `PodConfigValidationError` | exception      | Invalid model field value                                     |
+| `PodURLParseError`         | exception      | Malformed provider WSS URL                                    |
+| `NamespaceDetectionError`  | exception      | Could not resolve K8s namespace                               |
 
 ---
 
@@ -641,7 +651,8 @@ Defined in `consts.py` — all `Final`, none mutable at runtime:
 | `MAX_RECONNECT_ATTEMPTS`  | `3`                                                   | Hard cap on auto-reconnect tries                                                                                      |
 | `RECONNECT_BACKOFF_BASE`  | `2.0`                                                 | Base for exponential back-off (`base ** attempt`)                                                                     |
 | `_BANNER_IDLE_TIMEOUT`    | `0.5` s                                               | Idle gap that ends banner drain (PlainTTY Phase 1)                                                                    |
-| `_RECV_MAX_CHARS`         | `10 MiB`                                              | Per-response character cap in `_recv_until` (`max_chars`); raises `RuntimeError` if exceeded                          |
+| `_RECV_MAX_CHARS`         | `10 MiB`                                              | Per-response character cap in `_recv_until` (`max_chars`); raises `PodConnectionError` if exceeded                    |
+| `_RECV_MAX_FRAME_CHARS`   | `2 MiB`                                               | Per-frame character cap in `_recv_frame`; raises `PodConnectionError` if exceeded                                     |
 | `K8S_NAMESPACE_FILE`      | `/run/secrets/kubernetes.io/serviceaccount/namespace` | K8s downward-API namespace file                                                                                       |
 | `ANSI_ESCAPE_RE`          | compiled regex                                        | Strips ANSI/VT100 escape sequences                                                                                    |
 | `PLAINTTY_WSS_RE`         | compiled regex                                        | Validates and extracts `service_id` from PlainTTY WSS URL; end-anchored (`$`) to reject URLs with extra path segments |
