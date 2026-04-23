@@ -1,685 +1,1067 @@
-# PodWrangler — Architecture Reference
+# podwrangler — Architecture
 
-> **Version:** 0.1.0 · **Python:** ≥ 3.13 · **Runtime deps:** `websockets ≥ 16`, `pydantic ≥ 2.10`
-
----
-
-## Table of Contents
-
-1. [Overview](#1-overview)
-2. [Module Map](#2-module-map)
-3. [Dependency Graph](#3-dependency-graph)
-4. [Provider System](#4-provider-system)
-5. [Data Models](#5-data-models)
-6. [Exception Hierarchy](#6-exception-hierarchy)
-7. [Connection State Machine](#7-connection-state-machine)
-8. [Session Lifecycle](#8-session-lifecycle)
-9. [Command Execution Flow](#9-command-execution-flow)
-10. [Registry & Session Factory](#10-registry--session-factory)
-11. [Shell Initialisation Protocol](#11-shell-initialisation-protocol)
-12. [Sentinel Protocol](#12-sentinel-protocol)
-13. [Reconnection Strategy](#13-reconnection-strategy)
-14. [Public API Surface](#14-public-api-surface)
-15. [Constants & Tunables](#15-constants--tunables)
-16. [Design Decisions](#16-design-decisions)
+|                     |                                                                  |
+|---------------------|------------------------------------------------------------------|
+| **Document status** | Living — updated alongside code                                  |
+| **Audience**        | Library contributors, integrators, operators, security reviewers |
+| **Python target**   | CPython ≥ 3.13                                                   |
+| **Conforms to**     | arc42 §1–12 (adapted), C4 levels 1–3, ADR conventions            |
+| **Last updated**    | 2026-04-23                                                       |
 
 ---
 
-## 1. Overview
+## Table of contents
 
-PodWrangler is an **async Python library** for executing shell commands inside Kubernetes pods exposed via WebSocket-based terminal services.
-
-The library is **provider-agnostic**: all knowledge about a specific access layer (URL schema, WebSocket framing, shell initialisation, namespace detection) is encapsulated in a `ProviderSpec` implementation. Built-in providers cover [PlainTTY](https://plaintty.com) (plain-text PTY over WebSocket) and the native Kubernetes exec API (binary-framed, `v4.channel.k8s.io`).
-
-```
-User code
-   │
-   ├─ PodRegistry          ← optional alias-based pod catalogue
-   │      └─ PodSession    ← async WebSocket session per pod
-   │
-   └─ PodSession           ← can also be used directly
-          │
-          ├─ PodEndpoint   ← identity + provider + token
-          │      ├─ PodIdentity    ← canonical K8s pod descriptor
-          │      └─ ProviderSpec   ← URL schema + shell protocol
-          │
-          └─ websockets    ← RFC-6455 WebSocket transport (asyncio)
-```
-
-Key characteristics:
-
-- **Fully async** — built on `asyncio` + `websockets` asyncio client.
-- **Provider-agnostic** — `ProviderSpec` protocol decouples URL schema, framing, and shell lifecycle from core session logic.
-- **Canonical K8s data model** — `PodIdentity` follows standard Kubernetes conventions (namespace, pod, container, cluster); providers map to/from it.
-- **Immutable config** — `PodEndpoint` and `PodConfig` are frozen Pydantic models; validated at construction time.
-- **Sentinel-based I/O** — cryptographically random tokens delimit command output and exit codes over the raw WebSocket stream (plain-text providers).
-- **Optional auto-reconnect** — exponential back-off, capped at `MAX_RECONNECT_ATTEMPTS`.
-- **Namespace auto-detection** — delegated to the provider (e.g. reads K8s downward-API file for PlainTTY).
+1. [Introduction & Goals](#1-introduction--goals)
+2. [Architecture Constraints](#2-architecture-constraints)
+3. [System Scope & Context](#3-system-scope--context)
+4. [Solution Strategy](#4-solution-strategy)
+5. [Building Block View](#5-building-block-view)
+6. [Runtime View](#6-runtime-view)
+7. [Deployment View](#7-deployment-view)
+8. [Crosscutting Concepts](#8-crosscutting-concepts)
+9. [Architecture Decisions (ADRs)](#9-architecture-decisions-adrs)
+10. [Quality Requirements](#10-quality-requirements)
+11. [Risks & Technical Debt](#11-risks--technical-debt)
+12. [Glossary](#12-glossary)
 
 ---
 
-## 2. Module Map
+## 1. Introduction & Goals
 
-```
-src/
-└── podwrangler/
-    ├── __init__.py           Public re-exports (all public symbols)
-    ├── consts.py             Compile-time constants and compiled regexes
-    ├── enums.py              ConnectionState StrEnum
-    ├── exceptions.py         Exception hierarchy (9 classes)
-    ├── models.py             Pydantic data models (CommandResult, PodEndpoint, PodConfig)
-    ├── registry.py           PodRegistry — alias catalogue + session factory + discovery
-    ├── session.py            PodSession  — async WebSocket session + command runner
-    ├── utils.py              Internal helpers (ANSI stripping, sentinels, parsing, recv)
-    └── providers/
-        ├── __init__.py       Provider re-exports
-        ├── base.py           PodIdentity, WssSchema, ProviderSpec (Protocol)
-        ├── plaintty.py       PlainTTYProvider — plain-text PTY over PlainTTY WSS
-        └── kubernetes.py     KubernetesProvider — binary-framed K8s exec API (stub)
-```
+### 1.1 What podwrangler is
+
+`podwrangler` is an **async, provider-agnostic Kubernetes pod management and execution
+library over WebSocket**, with first-class support for:
+
+* A stable REST-friendly exception → HTTP mapping (`integrations/http`).
+* A **session pool** with refcount / idle-TTL / LRU eviction (`session/pool.py`).
+* A **structured audit log** of every forwarded byte (`session.types.AuditEvent`).
+* A transparent **WebSocket proxy** for browser terminals (`session/proxy.py`).
+* A bidirectional **interactive stream** bound to a live pod session (
+  `session/stream.py`).
+* An alias-keyed **registry** of `(Provider, PodIdentity, Credentials)` triples (
+  `registry/`).
+
+It is **not** a kubectl replacement. It targets programmatic, long-running, multi-tenant
+workloads where the same pod exec endpoint must be reached through multiple wire
+shapes (native K8s, PlainTTY, custom reverse proxies, ...).
+
+### 1.2 Primary goals
+
+| #  | Goal                                        | How it's met                                                                                                         |
+|----|---------------------------------------------|----------------------------------------------------------------------------------------------------------------------|
+| G1 | **One exec abstraction, many wire shapes**  | Two orthogonal seams: `SchemaMapping` (URL) + `Transport` (framing + auth + shell-init).                             |
+| G2 | **Zero subclass explosion for new vendors** | `Provider` is a frozen dataclass; new vendors are *instances*, not subclasses.                                       |
+| G3 | **Strict typing, no runtime cost**          | py313 `type` aliases, `Protocol` + `@runtime_checkable`, `Final`, `ClassVar`.                                        |
+| G4 | **Safe by default**                         | `insecure=False`, secrets via `SecretStr`, query tokens redacted in logs, `extra="forbid"` on value objects.         |
+| G5 | **Async all the way down**                  | Every I/O touchpoint is `async`; no sync shims.                                                                      |
+| G6 | **Deterministic error surface**             | All failures flow through `PodClientError` hierarchy and map cleanly to HTTP.                                        |
+| G7 | **Testability**                             | Pure schema/codec layer; `ProxyClient` / `StreamClient` / `AuditLog` are `Protocol`s that accept queue-backed fakes. |
+
+### 1.3 Non-goals
+
+* Implementing a full Kubernetes client (no Deployment/Pod CRUD, no watch).
+* Tokens discovery / rotation agent — we *consume* `TokenProvider`s, we don't run them.
+* Replacing `kubectl port-forward` / `kubectl logs` (use the K8s API for those).
+* Windows-native PTY (the CLI `StdioStreamClient` is POSIX-only by design).
+
+### 1.4 Stakeholders
+
+| Role                  | Cares about                                                                   |
+|-----------------------|-------------------------------------------------------------------------------|
+| **Library user**      | Clean imports, stable public surface, typed errors, ergonomic `async with`.   |
+| **Platform operator** | Audit log, resource caps (`RECV_MAX_CHARS`, pool limits), TLS defaults.       |
+| **Security reviewer** | Secret handling, URL redaction, default verify mode, mTLS material lifecycle. |
+| **Contributor**       | Layer discipline, Protocols, no circular imports, one seam per concern.       |
 
 ---
 
-## 3. Dependency Graph
+## 2. Architecture Constraints
+
+### 2.1 Technical constraints
+
+| Constraint                     | Rationale                                                                                                              |
+|--------------------------------|------------------------------------------------------------------------------------------------------------------------|
+| **Python ≥ 3.13**              | Uses PEP 695 `type` aliases, `StrEnum`, structural `Protocol`, `Self` typing, `asyncio.timeout()` context manager.     |
+| **Pydantic v2**                | `SecretStr` redaction semantics, `model_config = ConfigDict(frozen=True, extra="forbid")`, `Field`-in-`Annotated`.     |
+| **`websockets` ≥ 12**          | `websockets.asyncio.client.connect`, `ClientConnection` at the package root, `recv()` returning `Data = str \| bytes`. |
+| **`httpx` async client**       | Discovery layer, pluggable verify modes.                                                                               |
+| **No YAML hard dep**           | PyYAML is optional; JSON kubeconfigs are accepted when PyYAML is absent.                                               |
+| **One event loop per session** | We never assume a shared loop; per-loop locks are keyed by `WeakKeyDictionary`.                                        |
+
+### 2.2 Organisational constraints
+
+* **Public surface is covered by semver.** The `__all__` of every package listed in §5
+  is the contract.
+* **No import cycles** — enforced by the layering in §5.1. CI should run
+  `pytest --import-mode=importlib` and `python -X importtime`.
+* **Typing is strict.** The library ships `py.typed`; `mypy --strict` and `pyright` must
+  both pass.
+* **Secrets never appear in a stored URL**, never in `__repr__`, never in serialised
+  JSON.
+
+### 2.3 Conventions
+
+* **Frozen value objects**: every dataclass whose identity is its data uses
+  `@dataclass(frozen=True, slots=True)`.
+* **`__slots__` on hot classes** to keep per-instance memory predictable (e.g.
+  `PodSession`, `StreamSession`).
+* **Private helpers prefixed with `_`**; module-private constants `UPPER_SNAKE`.
+* **Exception attributes are `Final`**, populated in `__init__`, consumable by handlers
+  without reparsing `str(exc)`.
+
+---
+
+## 3. System Scope & Context
+
+### 3.1 Level-1 context diagram (C4 "System Context")
 
 ```mermaid
-graph TD
-    subgraph External
-        WS[websockets]
-        PYD[pydantic]
-    end
-
-    subgraph podwrangler
-        INIT[__init__.py]
-        CONSTS[consts.py]
-        ENUMS[enums.py]
-        EXC[exceptions.py]
-        MODELS[models.py]
-        UTILS[utils.py]
-        REG[registry.py]
-        SES[session.py]
-
-        subgraph providers
-            PBASE[providers/base.py]
-            PRF[providers/plaintty.py]
-            PK8S[providers/kubernetes.py]
-        end
-    end
-
-    INIT --> SES
-    INIT --> REG
-    INIT --> MODELS
-    INIT --> EXC
-    INIT --> PBASE
-    INIT --> PRF
-    INIT --> PK8S
-
-    MODELS --> EXC
-    MODELS --> PBASE
-    MODELS --> PYD
-
-    SES --> CONSTS
-    SES --> ENUMS
-    SES --> EXC
-    SES --> MODELS
-    SES --> PBASE
-    SES --> UTILS
-    SES --> WS
-
-    REG --> CONSTS
-    REG --> EXC
-    REG --> MODELS
-    REG --> PBASE
-    REG --> SES
-
-    PRF --> CONSTS
-    PRF --> EXC
-    PRF --> PBASE
-    PRF --> UTILS
-    PRF --> WS
-
-    PK8S --> EXC
-    PK8S --> PBASE
-    PK8S --> WS
-
-    UTILS --> CONSTS
-    UTILS --> WS
+C4Context
+    title podwrangler — System Context
+    Person(dev, "Application / CLI")
+    System(pw, "podwrangler", "Async K8s pod exec & proxy")
+    System_Ext(k8s, "Kubernetes API server", "native /exec endpoint")
+    System_Ext(proxy, "Reverse-proxy vendor", "PlainTTY /  custom")
+    System_Ext(creds, "Credential plugin", "exec-plugin / kubeconfig / mTLS")
+    System_Ext(browser, "Browser / xterm.js", "WebSocket client")
+    Rel(dev, pw, "PodSession.run(cmd)\nStreamSession / ProxySession")
+    Rel(pw, k8s, "wss://…/api/v1/namespaces/{ns}/pods/{pod}/exec", "v4.channel.k8s.io")
+    Rel(pw, proxy, "wss://{host}/exec/{service_id}/", "raw PTY")
+    Rel(pw, creds, "async TokenProvider()", "subprocess / file")
+    Rel(browser, pw, "WebSocket (via ProxySession)", "raw frames")
 ```
+
+**ASCII fallback**:
+
+```
+ ┌──────────────┐      ┌──────────────┐      ┌─────────────────────┐
+ │  App / CLI   │─────►│  podwrangler │─────►│  K8s API / proxy    │
+ └──────────────┘      │              │      └─────────────────────┘
+                       │              │      ┌─────────────────────┐
+ ┌──────────────┐      │              │◄─────│  TokenProvider      │
+ │ Browser xterm│─────►│              │      │  exec-plugin / kube │
+ └──────────────┘      └──────────────┘      └─────────────────────┘
+```
+
+### 3.2 External interfaces
+
+| Interface              | Direction        | Transport                    | Contract                                                |
+|------------------------|------------------|------------------------------|---------------------------------------------------------|
+| **Pod exec**           | out              | `wss://`                     | v4.channel.k8s.io **or** raw PTY (text)                 |
+| **Pod discovery**      | out              | `https://`                   | K8s pods list, chunk-paginated, **or** vendor JSON list |
+| **Credential supply**  | in (callback)    | async Python call            | `TokenProvider() -> SecretStr`                          |
+| **Audit sink**         | out (callback)   | sync `write` + async `flush` | `AuditLog` protocol                                     |
+| **Browser client**     | in               | `ws://` frames               | Opaque bytes/str; optional JSON resize event            |
+| **HTTP error mapping** | out (library fn) | `http.HTTPStatus` + dict     | `http_status_for(exc)` + `error_payload(exc)`           |
 
 ---
 
-## 4. Provider System
+## 4. Solution Strategy
 
-### 4.1 `PodIdentity` — canonical pod descriptor
+### 4.1 Five guiding strategy statements
 
-```mermaid
-classDiagram
-    class PodIdentity {
-        +str pod_name
-        +str|None namespace
-        +str|None service
-        +str|None deployment
-        +str|None container
-        +str|None cluster
-        +int|None cols
-        +label: str  [property]
-    }
-```
+> **S1. Two seams, not ten.**
+> Every provider difference collapses onto `SchemaMapping` (URL) and `Transport` (
+> framing + auth + shell). Discovery is an optional third seam, not a first-class axis.
 
-`PodIdentity` is a **frozen Pydantic `BaseModel`** following standard Kubernetes
-conventions:
+> **S2. Providers are data.**
+> A `Provider` is a frozen dataclass composing a schema + transport + discovery. Adding
+> a provider is one function call, not a subclass.
 
-| Field        | K8s concept             | PlainTTY mapping               | K8s direct mapping      |
-|--------------|-------------------------|--------------------------------|-------------------------|
-| `pod_name`   | Pod name                | `pod` query param              | path segment            |
-| `namespace`  | Namespace               | detected at runtime            | path segment            |
-| `service`    | Deployment name         | derived via `_derive_service`  | derived                 |
-| `deployment` | ReplicaSet hash         | derived via `_derive_service`  | derived                 |
-| `container`  | Container name          | N/A (single container)         | `container` query param |
-| `cluster`    | API server / cluster ID | PlainTTY `{host}/{service_id}` | API server host         |
-| `cols`       | Terminal width hint     | parsed from URL `cols=` param  | N/A                     |
+> **S3. Secrets flow sideways.**
+> `Credentials` is a value object produced by the caller, consumed only by the
+`Authenticator` at dial time. It is never embedded in a URL that gets stored or logged.
 
-### 4.2 `WssSchema` — resolved connection spec
+> **S4. Layers are strictly one-way.**
+> `core` depends on nothing; `wire` depends only on `core`; `auth` depends only on
+`core`; `providers` depends on `core + wire + auth`; `session` depends on `providers`;
+`registry`/`integrations` are leaves. Violations are import-time errors.
 
-```mermaid
-classDiagram
-    class WssSchema {
-        +str url
-        +bool is_binary_framed
-        +tuple~str~ subprotocols
-        +dict extra
-    }
-```
+> **S5. All failure paths are typed.**
+> Every I/O error raises a subclass of `PodClientError`. The HTTP integration layer is a
+> pure function of that hierarchy.
 
-Produced by `ProviderSpec.build_wss_schema`. Consumed by `PodSession` to open the WebSocket and drive the shell protocol.
+### 4.2 Key patterns
 
-- `is_binary_framed=False` → plain-text PTY (PlainTTY); frames are UTF-8 strings.
-- `is_binary_framed=True` → binary channel framing (K8s); each frame is prefixed with a channel-identifier byte.
-- `subprotocols` → passed to `ws_connect` for sub-protocol negotiation (e.g. `["v4.channel.k8s.io"]`).
-- `extra` → provider-specific metadata (e.g. `{"service_id": "42", "cols": 220}` for PlainTTY; `{"bearer_token": "..."}` for K8s).
-- `WssSchema.__repr__` redacts `extra["bearer_token"]` as `***` to prevent credential leakage in logs.
-- `WssSchema` overrides `model_serializer` to redact `bearer_token` in `model_dump()` / `model_dump_json()` output, preventing credential leakage during serialisation.
-
-### 4.3 `ProviderSpec` — protocol
-
-```python
-@runtime_checkable
-class ProviderSpec(Protocol):
-    name: str                                                    # "plaintty", "kubernetes"
-    def build_wss_schema(self, identity, token) -> WssSchema: ...
-    def parse_url(self, url) -> tuple[PodIdentity, str]: ...    # → (identity, token)
-    async def init_shell(self, ws, schema) -> None: ...
-    async def detect_namespace(self, ws, identity, schema) -> str: ...
-    async def list_pods(self, token, **kwargs) -> list[PodIdentity]: ...
-```
-
-No inheritance required — implement the protocol structurally to add a new provider.
-
-> **Note:** `isinstance(x, ProviderSpec)` only verifies that *x* has the required attribute names — it does **not** check signatures or return types. This is a known limitation of `@runtime_checkable` protocols in Python.
-
-### 4.4 Built-in providers
-
-#### `PlainTTYProvider`
-
-- Plain-text PTY stream over `wss://k8s.provider.com/exec/{service_id}/`.
-- `service_id` stored in `PodIdentity.cluster`; `cols` parsed from the URL stored in `PodIdentity.cols` (falls back to `self.cols` when absent) and reflected in `WssSchema.extra`.
-- Shell init: two-phase (drain banner → suppress PS1/echo/set cols/ready probe).
-- Namespace detection: reads `/run/secrets/kubernetes.io/serviceaccount/namespace` inside the pod.
-- `list_pods`: not yet implemented (raises `NotImplementedError`).
-
-#### `KubernetesProvider`
-
-- Binary-framed exec API: `wss://{host}/api/v1/namespaces/{ns}/pods/{pod}/exec`.
-- Sub-protocol: `v4.channel.k8s.io`; `is_binary_framed=True`.
-- Bearer token passed via `Authorization` header (not in URL); stored in `WssSchema.extra["bearer_token"]` (redacted in `repr`).
-- `init_shell`: not yet implemented (raises `NotImplementedError`).
-- `detect_namespace`: returns `identity.namespace` directly (always known at URL construction time).
-- `list_pods`: not yet implemented (raises `NotImplementedError`).
-
-#### Adding a new provider
-
-Implement the `ProviderSpec` protocol (no inheritance):
-
-```python
-class MyProvider:
-    name = "myprovider"
-
-    def build_wss_schema(self, identity: PodIdentity, token: str) -> WssSchema: ...
-    def parse_url(self, url: str) -> tuple[PodIdentity, str]: ...
-    async def init_shell(self, ws, schema: WssSchema) -> None: ...
-    async def detect_namespace(self, ws, identity, schema) -> str: ...
-    async def list_pods(self, token: str, **kwargs) -> list[PodIdentity]: ...
-```
+| Pattern                                     | Where                                                                                                                                                 | Why                                                              |
+|---------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------|
+| **Strategy** (runtime-checkable `Protocol`) | `SchemaMapping`, `Transport`, `Authenticator`, `ShellInit`, `NamespaceDetector`, `Discovery`, `AuditLog`, `StreamClient`, `ProxyClient`, `FrameCodec` | Zero-cost abstraction; any object with the right shape is valid. |
+| **Composition over inheritance**            | `Provider`, `BaseTransport`                                                                                                                           | No class explosion for vendor variants.                          |
+| **Value object**                            | `PodIdentity`, `Credentials`, `CommandResult`, `DialRequest`, `PodEntry`, `AuditEvent`                                                                | Frozen, hashable, safe to share across tasks.                    |
+| **Factory function**                        | `kubeconfig_provider`, `proxy_provider`, `plaintty`, `build_k8s_transport`, `build_raw_pty_transport`, `proxy_connect`                                | Ergonomic shortcuts; zero state.                                 |
+| **Async context manager**                   | `PodSession`, `PodSessionManager.acquire()`                                                                                                           | Deterministic cleanup under cancellation.                        |
+| **Refcounted pool + LRU eviction**          | `PodSessionManager`                                                                                                                                   | Shared sessions, idle reaper, bounded resources.                 |
+| **Two-phase sentinel dance**                | `K8sShellInit`, `PTYShellInit`                                                                                                                        | Survive the PTY echo window before `stty -echo` lands.           |
+| **Rolling-tail sentinel match**             | `PodSession._recv_until_text`, `wire.utils.recv_until`                                                                                                | O(n) cross-frame detection; no O(n²) scans.                      |
+| **Protocol-based testability**              | Queue-backed `StreamClient` / `ProxyClient` fakes                                                                                                     | Integration tests without a real WebSocket.                      |
 
 ---
 
-## 5. Data Models
+## 5. Building Block View
 
-All models are **frozen Pydantic `BaseModel`** instances — immutable after construction, schema-validated, and serialisable.
+### 5.1 Package topology (Level-2 C4 "Container")
 
-```mermaid
-classDiagram
-    class PodEndpoint {
-        +PodIdentity identity
-        +ProviderSpec provider
-        +SecretStr token
-        +wss_schema: WssSchema  [property]
-        +label: str             [property]
-        +from_url(url, provider) PodEndpoint  [classmethod]
-    }
-
-    class PodConfig {
-        +PodEndpoint endpoint
-        +str namespace
-        +label: str    [property]
-        +project: str  [property]
-    }
-
-    class CommandResult {
-        +str command
-        +str output
-        +int|None exit_code
-        +str pod_label
-        +BaseException|None error  [excluded from serialisation]
-        +succeeded: bool  [property]
-        +failed: bool     [property]
-        +raise_on_error()
-    }
-
-    PodConfig "1" --> "1" PodEndpoint : contains
-    PodEndpoint "1" --> "1" PodIdentity : owns
-    PodEndpoint "1" --> "1" ProviderSpec : delegates to
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│                         podwrangler (library)                            │
+│                                                                          │
+│   ┌────────────────────────┐   ┌────────────────────────────────────┐    │
+│   │  registry              │   │  integrations.http                 │    │
+│   │  ─ PodRegistry         │   │  ─ http_status_for / error_payload │    │
+│   │  ─ PodEntry            │   │  ─ constants                       │    │
+│   └─────────┬──────────────┘   └──────────────┬─────────────────────┘    │
+│             │                                 │                          │
+│             ▼                                 ▼                          │
+│   ┌──────────────────────────────────────────────────────────────────┐   │
+│   │  session                                                         │   │
+│   │  ─ PodSession (sentinel-wrapped exec, auto-reconnect)            │   │
+│   │  ─ PodSessionManager (pool)                                      │   │
+│   │  ─ StreamSession (bidirectional, codec-aware)                    │   │
+│   │  ─ ProxySession  (transparent raw-frame passthrough)             │   │
+│   │  ─ AuditEvent / AuditLog / Direction                             │   │
+│   └──────────────────────────────┬───────────────────────────────────┘   │
+│                                  │                                       │
+│                                  ▼                                       │
+│   ┌──────────────────────────────────────────────────────────────────┐   │
+│   │  providers                                                       │   │
+│   │  ─ Provider                                                      │   │
+│   │  ─ SchemaMapping  (K8sExecSchema, TemplatedWssSchema)            │   │
+│   │  ─ Transport      (BaseTransport, authenticators, shell-init)    │   │
+│   │  ─ Discovery      (K8sApiDiscovery, RestDiscovery, NullDiscovery)│   │
+│   └──────────┬─────────────────────────────────────┬─────────────────┘   │
+│              │                                     │                     │
+│              ▼                                     ▼                     │
+│   ┌──────────────────────┐     ┌────────────────────────────────────┐    │
+│   │  wire                │     │  auth                              │    │
+│   │  ─ FrameCodec        │     │  ─ TokenProvider                   │    │
+│   │  ─ Channel enum      │     │  ─ kubeconfig / exec-plugin        │    │
+│   │  ─ recv_until / util │     │  ─ mTLS context builders           │    │
+│   └──────────┬───────────┘     └────────────────────┬───────────────┘    │
+│              │                                      │                    │
+│              ▼                                      ▼                    │
+│   ┌──────────────────────────────────────────────────────────────────┐   │
+│   │  core  (foundation — no I/O, no sibling imports)                 │   │
+│   │  ─ constants  ─ enums  ─ credentials  ─ exceptions               │   │
+│   │  ─ identity   ─ models ─ types                                   │   │
+│   └──────────────────────────────────────────────────────────────────┘   │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
-### `PodEndpoint.from_url`
+**Dependency rule**: arrows point downward only. A package never imports upward.
 
-```python
-endpoint = PodEndpoint.from_url(wss_url, provider)
-# Calls provider.parse_url(wss_url) → (identity, token)
-# Returns PodEndpoint(identity=identity, provider=provider, token=token)
+### 5.2 Package responsibilities (Level-3 C4 "Component")
+
+#### 5.2.1 `core`
+
+| Module           | Responsibility               | Key exports                                                               |
+|------------------|------------------------------|---------------------------------------------------------------------------|
+| `constants.py`   | Numerical & regex invariants | `ANSI_ESCAPE_RE`, `RECV_MAX_CHARS`, `DEFAULT_*_TIMEOUT`, reconnect policy |
+| `enums.py`       | Lifecycle state machine      | `ConnectionState` + `is_active`/`is_terminal`/`can_connect`               |
+| `credentials.py` | Auth material value object   | `Credentials` (with `fingerprint()`)                                      |
+| `exceptions.py`  | Typed error hierarchy        | `PodClientError` + 9 subclasses                                           |
+| `identity.py`    | Pod-descriptor value object  | `PodIdentity`, `derive_service`                                           |
+| `models.py`      | Command result value object  | `CommandResult`                                                           |
+| `types.py`       | Annotated scalar aliases     | `NonEmptyStr`, `Port`, `PositiveInt`, `Timeout`                           |
+
+**Invariant**: this package imports nothing from its siblings.
+
+#### 5.2.2 `wire`
+
+| Module         | Responsibility                                                                                                    |
+|----------------|-------------------------------------------------------------------------------------------------------------------|
+| `codec.py`     | The `FrameCodec` protocol + 3 concrete codecs (K8s channel, raw PTY, stripped binary)                             |
+| `utils.py`     | Shared helpers: `recv_until`, `drain_idle`, `clean_text`, `shell_quote`, `make_sentinels`, `parse_command_output` |
+| `types.py`     | `Channel` enum (STDIN/STDOUT/STDERR/ERROR/RESIZE)                                                                 |
+| `constants.py` | Wire-level caps derived from `core.constants`                                                                     |
+
+#### 5.2.3 `auth`
+
+| Module           | Responsibility                                                                                                                    |
+|------------------|-----------------------------------------------------------------------------------------------------------------------------------|
+| `types.py`       | `TokenProvider` async callable alias                                                                                              |
+| `kubeconfig.py`  | Read `user.token` / `user.tokenFile` from kubeconfig; YAML-preferred, JSON-fallback                                               |
+| `exec_plugin.py` | Run a `client.authentication.k8s.io/v1` exec plugin; cache per `expirationTimestamp - 30s`; per-loop lock via `WeakKeyDictionary` |
+| `tls.py`         | Build hostname-verifying `ssl.SSLContext` from files or in-memory PEM; wipe temp key material                                     |
+| `constants.py`   | `EXP_SKEW_SECONDS`, `DEFAULT_PLUGIN_TIMEOUT`                                                                                      |
+
+#### 5.2.4 `providers`
+
+| Module         | Responsibility                                                                                                                                            |
+|----------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `types.py`     | All `Protocol`s + `VerifyMode` alias + `ProxyOptions` TypedDict                                                                                           |
+| `schema.py`    | `K8sExecSchema`, `TemplatedWssSchema` — pure URL ↔ identity functions                                                                                     |
+| `transport.py` | `BaseTransport` composing `FrameCodec` + `Authenticator` + `ShellInit` + `NamespaceDetector`; `build_k8s_transport` / `build_raw_pty_transport` factories |
+| `discovery.py` | `K8sApiDiscovery` (paginated), `RestDiscovery` (vendor JSON), `NullDiscovery`                                                                             |
+| `factory.py`   | `Provider` dataclass + `kubeconfig_provider` / `proxy_provider` / `plaintty`                                                                              |
+| `constants.py` | `K8S_EXEC_SUBPROTOCOL`, sentinel caps, discovery defaults                                                                                                 |
+
+**The two seams**:
+
+```
+                 ┌──────────────────────────────────────────┐
+                 │              Provider                    │
+                 │  ┌──────────────┐  ┌──────────────────┐  │
+                 │  │ SchemaMapping │  │   Transport      │  │
+                 │  │   (URL)      │  │ (framing + auth  │  │
+                 │  │              │  │  + shell-init)   │  │
+                 │  └──────┬───────┘  └────────┬─────────┘  │
+                 │         │                   │            │
+                 │         │          ┌────────┴─────────┐  │
+                 │         │          │   FrameCodec     │  │
+                 │         │          └──────────────────┘  │
+                 │         │                                │
+                 │  ┌──────┴────────┐     ┌──────────────┐  │
+                 │  │   Discovery   │     │ Authenticator│  │
+                 │  │   (optional)  │     └──────────────┘  │
+                 │  └───────────────┘                       │
+                 └──────────────────────────────────────────┘
 ```
 
-### `PodEndpoint.token`
+#### 5.2.5 `session`
 
-Stored as `pydantic.SecretStr` — prevents the token from appearing in logs, `repr`, or accidental serialisation. Use `.get_secret_value()` to retrieve the raw string (done internally by `wss_schema`).
+| Module         | Responsibility                                                                                                                  |
+|----------------|---------------------------------------------------------------------------------------------------------------------------------|
+| `session.py`   | `PodSession` — connection lifecycle, `run`, `run_many`, `attach`, `send_stdin`, `resize`, auto-reconnect, sentinel-wrapped exec |
+| `pool.py`      | `PodSessionManager` — refcount pool, idle-TTL reaper, LRU eviction                                                              |
+| `stream.py`    | `StreamSession` (3 pumps + heartbeat + backpressure queue), audit sinks, `stream_pod_output`                                    |
+| `proxy.py`     | `ProxySession` — transparent raw-frame bridge, no codec, optional resize translation                                            |
+| `types.py`     | All session-layer `Protocol`s + `AuditEvent` + `Direction` + callable aliases                                                   |
+| `constants.py` | Tuning defaults (timeouts, queue sizes, frame caps)                                                                             |
 
-`PodEndpoint.from_url` with `KubernetesProvider` returns an empty-string token (the Bearer token is not embedded in K8s exec URLs). The validator accepts an empty string in this case; callers must supply the token separately when constructing the `PodEndpoint` directly.
+#### 5.2.6 `registry` & `integrations.http`
 
-### `PodEndpoint.wss_schema`
+| Module                           | Responsibility                                                                                                    |
+|----------------------------------|-------------------------------------------------------------------------------------------------------------------|
+| `registry/registry.py`           | Alias-keyed `(Provider, PodIdentity, Credentials)` catalogue + `PodSession` factory + discovery→register pipeline |
+| `integrations/http/status.py`    | `PodClientError` → `HTTPStatus` map; JSON-safe `error_payload(exc)` with redaction + truncation                   |
+| `integrations/http/constants.py` | Caps and URL-secret regex (single source of truth)                                                                |
 
-Computed property — calls `provider.build_wss_schema(identity, token.get_secret_value())` on each access. Resolved once per `connect()` call inside `PodSession`.
+### 5.3 Protocol catalogue
+
+```
+FrameCodec         : encode(channel, bytes) -> bytes|str
+                     decode(frame)          -> (channel, bytes)
+                     binary: ClassVar[bool]
+
+SchemaMapping      : build(identity, creds) -> str
+                     parse(url)             -> (identity, creds)
+                     matches(url)           -> bool
+                     name: ClassVar[str]
+
+Authenticator      : apply(DialRequest, creds) -> None
+
+ShellInit          : async init(ws, identity) -> None
+
+NamespaceDetector  : async detect(ws, identity) -> str
+
+Transport          : codec, subprotocols, authenticator, shell_init,
+                     namespace_detector, prepare_dial(url, creds) -> DialRequest
+
+Discovery          : async list_pods(creds, **kwargs) -> list[PodIdentity]
+
+AuditLog           : write(AuditEvent) -> None
+                     async flush() -> None
+
+StreamClient       : async send(bytes), async recv() -> bytes|None,
+                     async close()
+
+ProxyClient        : async send_raw(bytes|str),
+                     async recv_raw() -> bytes|str|None,
+                     async close()
+
+TokenProvider      : async () -> SecretStr
+```
+
+All are `@runtime_checkable`, allowing `isinstance(obj, Protocol)` for late-bound
+plugin-style validation.
 
 ---
 
-## 6. Exception Hierarchy
+## 6. Runtime View
 
-```mermaid
-classDiagram
-    class PodClientError
-    class PodNotFoundError {
-        +str alias
-        +list~str~ available
-    }
-    class PodConnectionError {
-        +str pod_label
-        +str reason
-    }
-    class PodNotConnectedError {
-        +str pod_label
-    }
-    class PodCommandError {
-        +str pod_label
-        +str command
-        +int|None exit_code
-        +str output
-    }
-    class PodCommandTimeoutError {
-        +str pod_label
-        +str command
-        +float timeout
-    }
-    class PodConfigValidationError {
-        +str field
-        +object value
-        +str reason
-    }
-    class PodURLParseError {
-        +str url
-        +str reason
-    }
-    class NamespaceDetectionError {
-        +str reason
-    }
-
-    PodClientError <|-- PodNotFoundError
-    PodClientError <|-- PodConnectionError
-    PodClientError <|-- PodNotConnectedError
-    PodClientError <|-- PodCommandError
-    PodClientError <|-- PodCommandTimeoutError
-    PodClientError <|-- PodConfigValidationError
-    PodClientError <|-- PodURLParseError
-    PodClientError <|-- NamespaceDetectionError
-```
-
----
-
-## 7. Connection State Machine
-
-```mermaid
-stateDiagram-v2
-    [*] --> DISCONNECTED : __init__
-
-    DISCONNECTED --> CONNECTING : connect()
-    CLOSED --> RECONNECTING: run() [auto_reconnect=True]
-    RECONNECTING --> CONNECTING: _connect_locked()
-
-    CONNECTING --> CONNECTED : WebSocket open\n+ provider.init_shell\n+ namespace resolved
-    CONNECTING --> CLOSED : any error during connect
-
-    CONNECTED --> CLOSING : close()
-    CLOSING --> CLOSED : WebSocket closed
-
-    CLOSED --> [*]
-```
-
-`ConnectionState` is a `StrEnum` with values: `disconnected`, `connecting`,
-`reconnecting`, `connected`, `closing`, `closed`.
-
-`is_connected` is `True` only when state is `CONNECTED` **and** `_ws is not None`.
-
-Calling `connect()` manually from `CLOSED` state without `auto_reconnect=True` raises `PodNotConnectedError`. Use a fresh `PodSession` instance to reconnect after an explicit `close()`.
-
-The `RECONNECTING` state is entered by `_ensure_connected_locked` when
-`auto_reconnect=True` and the session is not connected. It transitions to `CONNECTING`
-when the actual connection attempt begins.
-
----
-
-## 8. Session Lifecycle
+### 6.1 Connect + run — happy path
 
 ```mermaid
 sequenceDiagram
-    participant User
-    participant PodSession
-    participant Provider
-    participant WebSocket
-    participant Pod
-
-    User->>PodSession: async with PodSession(endpoint) as s
-    PodSession->>PodSession: connect()
-    PodSession->>PodSession: schema = endpoint.wss_schema
-    PodSession->>WebSocket: ws_connect(schema.url, subprotocols=..., headers=...)
-    WebSocket->>Pod: TCP + TLS + WS handshake
-    PodSession->>Provider: init_shell(ws, schema)
-    Provider->>Pod: shell initialisation
-    Pod-->>Provider: ready
-    PodSession->>Provider: detect_namespace(ws, identity, schema)
-    Provider->>Pod: namespace probe
-    Pod-->>Provider: namespace string
-    PodSession-->>User: session ready (state=CONNECTED)
-
-    User->>PodSession: await s.run("ls -la")
-    PodSession-->>User: CommandResult
-
-    User->>PodSession: __aexit__
-    PodSession->>WebSocket: close()
-    WebSocket->>Pod: WS close frame
+    autonumber
+    participant U as User code
+    participant S as PodSession
+    participant Sch as schema
+    participant T as transport
+    participant A as authenticator
+    participant WS as websockets client
+    participant K as Kubelet / proxy
+    U ->> S: await connect()
+    S ->> S: acquire self._lock
+    S ->> Sch: build(identity, creds)
+    Sch -->> S: url
+    S ->> T: prepare_dial(url, creds)
+    T ->> A: apply(req, creds)
+    A -->> T: headers / subprotocols mutated
+    T -->> S: DialRequest
+    S ->> WS: ws_connect(url, ssl, headers, subprotocols)
+    WS ->> K: WebSocket handshake
+    K -->> WS: 101 Switching Protocols
+    WS -->> S: ClientConnection
+    S ->> T: shell_init.init(ws, identity)
+    T ->> K: stty -echo, PS1='', echo stty_sentinel
+    K -->> T: ...stty_sentinel...
+    T ->> K: echo ready_sentinel
+    K -->> T: ...ready_sentinel...
+    T ->> T: namespace_detector.detect(...)
+    T -->> S: namespace
+    S -->> U: state=CONNECTED
+    U ->> S: await run("ls -la")
+    S ->> S: acquire lock
+    S ->> S: make_sentinels() -> (out, exit)
+    S ->> K: codec.encode(STDIN, "ls -la 2>&1, echo out, echo $?, echo exit")
+    loop until exit_sentinel
+        K -->> S: frame(s)
+        S ->> S: codec.decode -> accumulate (rolling tail)
+    end
+    S ->> S: parse_command_output(raw, out, exit)
+    S -->> U: CommandResult(command, output, exit_code, pod_label)
 ```
 
-### `PodSession` construction options
+### 6.2 Auto-reconnect state machine
 
-| Parameter         | Type          | Default  | Description                                     |
-|-------------------|---------------|----------|-------------------------------------------------|
-| `endpoint`        | `PodEndpoint` | required | Connection target (identity + provider + token) |
-| `namespace`       | `str \| None` | `None`   | Override provider namespace detection           |
-| `connect_timeout` | `float`       | `15.0` s | Timeout for the entire connect phase            |
-| `auto_reconnect`  | `bool`        | `False`  | Reconnect on next `run()` if disconnected       |
-| `insecure`        | `bool`        | `False`  | Skip TLS certificate verification               |
-
-### `PodSession.from_url`
-
-```python
-session = PodSession.from_url(wss_url, provider, namespace=None, ...)
-# Equivalent to: PodSession(PodEndpoint.from_url(wss_url, provider), ...)
+```
+                ┌───────────────┐
+                │ DISCONNECTED  │◄───────────────────────────┐
+                └──────┬────────┘                            │
+                   connect()                                 │
+                       ▼                                     │
+                ┌───────────────┐                            │
+                │  CONNECTING   │──────fail──────► CLOSED ───┤
+                └──────┬────────┘                            │
+                   success                                   │
+                       ▼                                     │
+                ┌───────────────┐         run() fails        │
+           ┌───►│   CONNECTED   │──(OSError/WsErr/Timeout)──►│
+           │    └──────┬────────┘                            │
+           │        close()                                  │
+           │           ▼                                     │
+           │    ┌───────────────┐                            │
+           │    │    CLOSING    │                            │
+           │    └──────┬────────┘                            │
+           │           ▼                                     │
+           │    ┌───────────────┐                            │
+           │    │    CLOSED     │                            │
+           │    └──────┬────────┘                            │
+           │  auto_reconnect && attempts<max                 │
+           │           ▼                                     │
+           │    ┌───────────────┐                            │
+           └────│ RECONNECTING  │                            │
+                └───────────────┘                            │
+                       │   (exceed max)                      │
+                       └─────────────────────────────────────┘
 ```
 
----
+**Backoff**: attempt \(n\) sleeps
+\[
+\text{delay}(n) = \min\!\big(\text{base}^{n},\, \text{cap}\big) + \mathcal{U}(0,
+\text{jitter})
+\]
+with defaults `base = 2.0`, `cap = 30.0`, `jitter = 0.0`.
 
-## 9. Command Execution Flow
-
-```mermaid
-flowchart TD
-    A[run / run_many called] --> B[acquire _lock]
-    B --> C[_ensure_connected_locked]
-    C --> D{is_connected?}
-    D -- Yes --> E[proceed]
-    D -- No, auto_reconnect=False --> ERR1[PodNotConnectedError]
-    D -- No, auto_reconnect=True --> F{reconnect attempts < MAX?}
-    F -- No --> ERR2[PodConnectionError max attempts]
-    F -- Yes --> G[exponential backoff sleep]
-    G --> H[_connect_locked]
-    H --> E
-
-    E --> I{command empty?}
-    I -- Yes --> RET0[CommandResult exit_code=0 output='']
-    I -- No --> J[wrap command with sentinels]
-    J --> K[ws.send wrapped command]
-    K --> L[_recv_until exit_sentinel\nwith asyncio.timeout]
-    L --> M{timeout?}
-    M -- Yes --> ERR3[PodCommandTimeoutError]
-    M -- No --> N[_parse_command_output]
-    N --> O[CommandResult]
-    O --> P{check=True?}
-    P -- Yes, exit≠0 --> ERR4[PodCommandError]
-    P -- No / exit=0 --> DONE[return CommandResult]
-```
-
-### `run_many` behaviour
-
-- Acquires `_lock` **per command** — other coroutines can call `run()` or `close()` between iterations.
-- **Non-atomic**: because the lock is released between commands, another coroutine may interleave its own `run()` call. The remote shell is stateful (working directory, environment variables), so callers must not rely on isolation between commands when concurrent access is possible.
-- `stop_on_error=True` → re-raises the first `PodClientError`.
-- `stop_on_error=False` (default) → captures errors into `CommandResult(error=exc, exit_code=None)` and continues.
-- When `check=True` and `stop_on_error=False`: a non-zero exit code raises `PodCommandError` immediately (check takes priority).
-
----
-
-## 10. Registry & Session Factory
-
-```mermaid
-classDiagram
-    class PodRegistry {
-        -dict~str,PodEndpoint~ _endpoints
-        +register(alias, endpoint)
-        +register_from_url(alias, url, provider)
-        +unregister(alias)
-        +get_endpoint(alias) PodEndpoint
-        +get_by_service(service) dict
-        +get_by_provider(provider_name) dict
-        +session(alias, namespace, connect_timeout, auto_reconnect) PodSession
-        +list_pods(provider, token, **kwargs) list~PodIdentity~
-        +aliases: list~str~    [property]
-        +services: list~str~   [property]
-        +providers: list~str~  [property]
-        +__len__() int
-        +__contains__(alias) bool
-    }
-```
-
-`PodRegistry.session()` is a **factory** — it calls `get_endpoint(alias)` then constructs a fresh `PodSession`. The registry does **not** own or track sessions.
-
-`PodRegistry.list_pods(provider, token)` calls `provider.list_pods(token)`, then auto-registers each discovered pod under the alias `"{provider.name}/{pod_name}"`.
-
----
-
-## 11. Shell Initialisation Protocol
-
-Shell initialisation is **fully delegated to the provider** via `provider.init_shell(ws, schema)`.
-
-### PlainTTY implementation (plain-text PTY)
+### 6.3 Pool — acquire / release / reap
 
 ```mermaid
 sequenceDiagram
-    participant PlainTTYProvider
-    participant Pod Shell
+    participant C as Caller
+    participant M as PodSessionManager
+    participant E as Entry
+    participant R as Reaper task
+    C ->> M: async with acquire(provider, identity, creds)
+    M ->> M: acquire self._lock
+    alt key not present
+        M ->> M: if len==max → pick LRU idle victim
+        M ->> M: create Entry(session)& #59; refcount=1
+    else key present
+        M ->> M: entry.refcount += 1
+    end
+    M ->> M: release self._lock
+    M ->> E: if not is_connected: await session.connect()
+    M -->> C: yield session
+    C ->> M: (exit)
+    M ->> M: lock& #59; refcount-=1& #59; last_released_at=now
+    alt idle_ttl <= 0 && refcount==0
+        M ->> E: evict & close
+    end
 
-    PlainTTYProvider->>Pod Shell: (WebSocket open — shell spawns)
-    Pod Shell-->>PlainTTYProvider: banner / initial prompt (drained with 0.5 s idle timeout)
-
-    PlainTTYProvider->>Pod Shell: PS1=''\nstty -echo cols {cols}\necho '__READY_{token}__'\n
-    Pod Shell-->>PlainTTYProvider: (echo suppressed output + ready sentinel)
-    PlainTTYProvider->>PlainTTYProvider: _recv_until(ready_sentinel) — discard all
-    Note over PlainTTYProvider: Shell is now silent, prompt-free, correct width
+    R -->> M: every idle_ttl/2
+    M ->> M: for each entry where now - last_released >= idle_ttl: evict
 ```
 
-**Phase 1** — `_drain_idle`: reads frames until a 0.5 s gap, discarding the login banner.
-**Phase 2** — atomic init payload: suppresses PS1, disables echo, sets terminal width (`cols` from `WssSchema.extra`), then probes with a unique ready sentinel.
+**Invariants**:
 
-### Kubernetes implementation
+* `entry.refcount >= 0` always.
+* A session is connected **before** yielding to the caller, or the acquire fails and the
+  entry is removed.
+* The reaper never evicts an entry with `refcount > 0`.
 
-Not yet implemented — `KubernetesProvider.init_shell` raises `NotImplementedError`. Binary channel framing (`v4.channel.k8s.io`) requires reading/writing prefixed binary frames.
-
-> **Note:** Namespace detection runs inside the same `asyncio.timeout(connect_timeout)` block as the WebSocket handshake and shell init. The timeout is shared across all phases; there is no independent sub-timeout for namespace detection.
-
----
-
-## 12. Sentinel Protocol
-
-Every command uses **two** cryptographically random sentinels generated by `_make_sentinels()`:
+### 6.4 StreamSession — three pumps + heartbeat
 
 ```
-__OUT_{token}__    ← marks end of stdout/stderr
-__EXIT_{token}__   ← marks end of exit-code line
+ ┌─────────────┐    recv()     ┌─────────────┐   queue.put    ┌─────────────┐
+ │  pod WS     │──────────────►│ pod_reader  │──────────────►│ asyncio.    │
+ └─────────────┘   (via attach)│   task      │  (bounded)    │  Queue      │
+                                └─────────────┘               └──────┬──────┘
+                                                                     │
+                                                                     ▼
+                                                              ┌─────────────┐
+                                                              │client_writer│
+                                                              │   task      │
+                                                              └──────┬──────┘
+                                                                     │ client.send
+                                                                     ▼
+                                                              ┌─────────────┐
+                                                              │   Client    │
+                                                              │ (browser /  │
+                                                              │  queue /    │
+                                                              │   stdio)    │
+                                                              └──────┬──────┘
+                                                                     │ client.recv
+                                                                     ▼
+                                                              ┌─────────────┐
+                                                              │client_reader│
+                                                              │   task      │
+                                                              └──────┬──────┘
+                                                                     │ send_stdin
+                                                                     ▼
+ ┌─────────────┐    heartbeat    ┌─────────────┐      pod_session.send_stdin
+ │ heartbeat   │────────────────►│  pod WS     │──────────────────────┘
+ │   task      │  (b"\n" every N)└─────────────┘
+ └─────────────┘
 ```
 
-Wire format sent to the pod shell:
+* `asyncio.wait(tasks, return_when=FIRST_COMPLETED)` — any task exiting cancels the
+  rest.
+* Backpressure: the pod reader awaits `queue.put`, which blocks when the queue is full →
+  the pod socket naturally rate-limits.
+* Exclusivity: one `StreamSession` per `PodSession`, enforced via
+  `WeakValueDictionary[id(pod_session), asyncio.Lock]`.
 
-```sh
-{user_command} 2>&1
-echo '__OUT_{token}__'
-echo $?
-echo '__EXIT_{token}__'
-```
-
-Parsing (`_parse_command_output`):
+### 6.5 ProxySession — transparent passthrough
 
 ```
-raw_output
-  ├─ [everything before __OUT__]   → output (rstrip "\n" only — leading/trailing whitespace preserved)
-  ├─ __OUT_{token}__
-  ├─ [first digit-only line]       → exit_code (int)
-  └─ __EXIT_{token}__
+  Client                 ProxySession            Pod WebSocket
+    │                         │                         │
+    ├─── send_raw(frame) ────►│                         │
+    │                         │──────── ws.send ───────►│
+    │                         │                         │
+    │                         │◄───── ws.recv ──────────┤
+    │◄─── send_raw(frame) ────│                         │
+    │                         │                         │
 ```
 
-ANSI escape sequences are stripped from all received text via `ANSI_ESCAPE_RE`.
+No codec is applied; raw `bytes`/`str` opcode is preserved end-to-end. The only optional
+intelligence is `intercept_resize`: if a client frame is a JSON `{"type":"resize",...}`,
+it is translated into the provider's native resize format before forwarding.
 
-`_recv_until` enforces a `_RECV_MAX_CHARS` (10 MiB) per-response **character** cap (Unicode code points, not UTF-8 bytes) — if the sentinel is not found before the limit is reached a `RuntimeError` is raised, preventing unbounded memory growth from a misbehaving pod. The parameter is named `max_chars` in the implementation.
-
-> This protocol applies to plain-text PTY providers (PlainTTY). Binary-framed providers (Kubernetes) use a different framing mechanism and will require a separate command execution path.
-
----
-
-## 13. Reconnection Strategy
+### 6.6 Exception → HTTP mapping
 
 ```mermaid
 flowchart LR
-    A[run called, not connected] --> B{auto_reconnect?}
-    B -- No --> FAIL[PodNotConnectedError]
-    B -- Yes --> C{_reconnect_count >= MAX_RECONNECT_ATTEMPTS=3?}
-    C -- Yes --> FAIL2[PodConnectionError]
-    C -- No --> D{_reconnect_count > 0?}
-    D -- Yes --> E["sleep(2.0 ** _reconnect_count)"]
-    D -- No --> F[connect immediately]
-    E --> F
-    F --> G[_connect_locked]
-    G --> H{success?}
-    H -- Yes --> I[_reconnect_count = 0]
-    H -- No --> J[_reconnect_count += 1] --> FAIL3[propagate exception]
+    E[raise PodClientError] --> H[http_status_for]
+    H --> M{{isinstance walk}}
+    M -->|NotFound| N1[404 NOT_FOUND]
+    M -->|ConfigValidation| N2[400 BAD_REQUEST]
+    M -->|URLParse| N3[400 BAD_REQUEST]
+    M -->|NotConnected| N4[409 CONFLICT]
+    M -->|NamespaceDetection| N5[409 CONFLICT]
+    M -->|CommandTimeout| N6[504 GATEWAY_TIMEOUT]
+    M -->|Authentication| N7[401 UNAUTHORIZED]
+    M -->|Connection| N8[502 BAD_GATEWAY]
+    M -->|Command| N9[500]
+    M -->|PodClientError| NA[500]
+    M -->|other| NB[500]
+    H --> P[error_payload]
+    P --> J[JSON body: error, message, redacted url, truncated output, ...]
 ```
 
-Back-off schedule:
-
-| Attempt | Sleep before                |
-|---------|-----------------------------|
-| 1st     | 0 s                         |
-| 2nd     | 2.0 s                       |
-| 3rd     | 4.0 s                       |
-| 4th+    | `PodConnectionError` raised |
-
-`_reconnect_count` is incremented **after** a failed attempt (not before), so the count always reflects the number of actual network calls made. On success `_connect_locked` resets it to `0`. On explicit `close()`, `_close_locked` also resets `_reconnect_count` to `0` so that a subsequent `connect()` (with `auto_reconnect=True`) always starts from a clean counter.
+Order matters: subclasses precede ancestors. `PodAuthenticationError` is deliberately
+tried before `PodConnectionError` (its parent) so auth failures become 401, not 502.
 
 ---
 
-## 14. Public API Surface
+## 7. Deployment View
 
-Exported from `src/podwrangler/__init__.py`:
+### 7.1 Supported deployment shapes
 
-| Symbol                     | Kind           | Description                                                   |
-|----------------------------|----------------|---------------------------------------------------------------|
-| `PodSession`               | class          | Async WebSocket session; primary entry point                  |
-| `PodRegistry`              | class          | Alias-based pod catalogue and session factory                 |
-| `PodEndpoint`              | Pydantic model | Immutable connection parameters (identity + provider + token) |
-| `PodConfig`                | Pydantic model | Endpoint + resolved namespace                                 |
-| `CommandResult`            | Pydantic model | Result of a single command execution                          |
-| `PodIdentity`              | Pydantic model | Canonical K8s-style pod descriptor                            |
-| `WssSchema`                | Pydantic model | Resolved WebSocket connection specification                   |
-| `ProviderSpec`             | Protocol       | Structural interface all providers must satisfy               |
-| `PlainTTYProvider`         | class          | PlainTTY plain-text PTY provider                              |
-| `KubernetesProvider`       | class          | Kubernetes exec API provider (stub)                           |
-| `ConnectionState`          | StrEnum        | Session state values                                          |
-| `PodClientError`           | exception      | Base for all library errors                                   |
-| `PodNotFoundError`         | exception      | Unknown alias in registry                                     |
-| `PodConnectionError`       | exception      | WebSocket / network failure                                   |
-| `PodNotConnectedError`     | exception      | Operation on disconnected session                             |
-| `PodCommandError`          | exception      | Non-zero exit code (when `check=True`)                        |
-| `PodCommandTimeoutError`   | exception      | Command exceeded timeout                                      |
-| `PodConfigValidationError` | exception      | Invalid model field value                                     |
-| `PodURLParseError`         | exception      | Malformed provider WSS URL                                    |
-| `NamespaceDetectionError`  | exception      | Could not resolve K8s namespace                               |
+| Shape                                      | Use                                             | Notes                                                                                    |
+|--------------------------------------------|-------------------------------------------------|------------------------------------------------------------------------------------------|
+| **In-process library**                     | FastAPI / aiohttp / Starlette service, CLI tool | Default — the library does not own a process.                                            |
+| **Sidecar to a pod**                       | In-cluster automation                           | `K8S_NAMESPACE_FILE` auto-detected; prefer `kubeconfig_token_provider` with `tokenFile`. |
+| **Gateway in front of PlainTTY Providers** | Multi-tenant browser terminal                   | `ProxySession` wraps each browser WS; `PodSessionManager` shares dial auth.              |
+| **Batch runner**                           | Parallel `run_many` across many pods            | Use `PodRegistry.list_pods(...)` + `gather()` of `acquire()`ed sessions.                 |
+
+### 7.2 Container deployment (illustrative FastAPI service)
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│  Pod: podwrangler-api                                               │
+│                                                                     │
+│  ┌───────────────────────────────────────────────────────────────┐  │
+│  │  FastAPI app                                                  │  │
+│  │   ├─ /exec/{alias}  → POST JSON (cmd) → PodSessionManager     │  │
+│  │   ├─ /stream/{alias} → WebSocket → StreamSession              │  │
+│  │   ├─ /proxy/{alias}  → WebSocket → ProxySession               │  │
+│  │   └─ exception_handler(PodClientError) → http_status_for()    │  │
+│  │                                                               │  │
+│  │  PodRegistry (in-memory)                                      │  │
+│  │  PodSessionManager(max=128, idle_ttl=30s)                     │  │
+│  │  JsonLineAuditLog → stdout → Loki / ELK                       │  │
+│  └───────────────────────────────────────────────────────────────┘  │
+│                                                                     │
+│  Env / secrets:                                                     │
+│   ─ KUBECONFIG=/var/run/secrets/kubeconfig                          │
+│   ─ PLAINTTY_API_TOKEN=<secret-ref>                                 │
+└─────────────────────────────────────────────────────────────────────┘
+          │                                          │
+          │ wss (K8s)                                │ wss (PlainTTY)
+          ▼                                          ▼
+   ┌─────────────┐                          ┌─────────────────────┐
+   │ kube-apiserv│                          │  vendor reverse     │
+   └─────────────┘                          │  proxy              │
+                                            └─────────────────────┘
+```
+
+### 7.3 Resource footprint per session (order-of-magnitude)
+
+| Resource           | Idle `PodSession` |                             Active `StreamSession` | Active `ProxySession` |
+|--------------------|------------------:|---------------------------------------------------:|----------------------:|
+| Open sockets       |                 1 |                         1 (shared with PodSession) |       1 (independent) |
+| OS FDs             |                 1 |                                                  1 |                     1 |
+| Python tasks       |                 0 |                                   3–4 (+heartbeat) |      2–3 (+heartbeat) |
+| Max buffered bytes |                 — | `queue_maxsize × max_frame_bytes` ≈ 16 MiB default | 0 (no internal queue) |
+| Audit rate         |                 0 |                               ≤ 2 events per frame |  ≤ 2 events per frame |
 
 ---
 
-## 15. Constants & Tunables
+## 8. Crosscutting Concepts
 
-Defined in `consts.py` — all `Final`, none mutable at runtime:
+### 8.1 Concurrency model
 
-| Constant                  | Value                                                 | Purpose                                                                                                               |
-|---------------------------|-------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------|
-| `DEFAULT_TERMINAL_COLS`   | `220`                                                 | Default terminal width (PlainTTY provider default)                                                                    |
-| `DEFAULT_CONNECT_TIMEOUT` | `15.0` s                                              | `asyncio.timeout` for full connect phase                                                                              |
-| `DEFAULT_COMMAND_TIMEOUT` | `30.0` s                                              | `asyncio.timeout` per `run()` call                                                                                    |
-| `MAX_RECONNECT_ATTEMPTS`  | `3`                                                   | Hard cap on auto-reconnect tries                                                                                      |
-| `RECONNECT_BACKOFF_BASE`  | `2.0`                                                 | Base for exponential back-off (`base ** attempt`)                                                                     |
-| `_BANNER_IDLE_TIMEOUT`    | `0.5` s                                               | Idle gap that ends banner drain (PlainTTY Phase 1)                                                                    |
-| `_RECV_MAX_CHARS`         | `10 MiB`                                              | Per-response character cap in `_recv_until` (`max_chars`); raises `PodConnectionError` if exceeded                    |
-| `_RECV_MAX_FRAME_CHARS`   | `2 MiB`                                               | Per-frame character cap in `_recv_frame`; raises `PodConnectionError` if exceeded                                     |
-| `K8S_NAMESPACE_FILE`      | `/run/secrets/kubernetes.io/serviceaccount/namespace` | K8s downward-API namespace file                                                                                       |
-| `ANSI_ESCAPE_RE`          | compiled regex                                        | Strips ANSI/VT100 escape sequences                                                                                    |
-| `PLAINTTY_WSS_RE`         | compiled regex                                        | Validates and extracts `service_id` from PlainTTY WSS URL; end-anchored (`$`) to reject URLs with extra path segments |
+* **One `asyncio.Lock` per `PodSession`** serialises `connect`/`close`/`run`/`run_many`
+  against state mutation.
+* **Low-level streaming (`attach`/`send_stdin`/`resize`) is NOT serialised against `run`
+  ** — mixing them on the same session requires the caller to own it exclusively (or use
+  `StreamSession`, which enforces exclusivity via a global `WeakValueDictionary`-keyed
+  lock).
+* **Per-event-loop locks** for `exec_plugin_token_provider` cache via
+  `WeakKeyDictionary[loop, asyncio.Lock]` — safe across test-suite loop restarts.
+* **Pool lock** (`PodSessionManager._lock`) guards the entry map; network I/O (
+  connect/close) happens outside it.
+* **Cancellation**: every `async with` and every task group honours `CancelledError`;
+  resources are released in `finally` blocks using `contextlib.suppress`.
+
+### 8.2 Error handling
+
+```
+BaseException
+└── PodClientError                       # catch-all root
+    ├── PodNotFoundError                 # registry miss
+    ├── PodConnectionError               # dial / TLS / WS error
+    │   └── PodAuthenticationError       # 401/403 distinction
+    ├── PodNotConnectedError             # use-before-connect
+    ├── PodCommandError                  # exit_code != 0 (output retained)
+    ├── PodCommandTimeoutError           # run() exceeded deadline
+    ├── PodConfigValidationError         # bad provider/auth config
+    ├── PodURLParseError                 # schema.parse mismatch
+    └── NamespaceDetectionError          # downward-API / identity failed
+```
+
+* **Structured attributes** on every subclass (`pod_label`, `alias`, `command`,
+  `exit_code`, `timeout`, `reason`, ...) — handlers never re-parse the message.
+* **`Final`-typed attributes** so mypy treats them as immutable.
+* **`error_payload()`** redacts URLs and truncates `output` to keep 4xx/5xx bodies sane.
+
+### 8.3 Security
+
+#### 8.3.1 TLS
+
+| Mode         | Trigger                                                     | Behaviour                                                                                                |
+|--------------|-------------------------------------------------------------|----------------------------------------------------------------------------------------------------------|
+| System trust | default (`insecure=False`, `verify=True`)                   | `websockets` uses system CA bundle.                                                                      |
+| Custom CA    | `build_*_transport(verify=ssl.SSLContext)`                  | Context passed through `DialRequest.verify`.                                                             |
+| Unverified   | `insecure=True` **or** `verify=False`                       | Explicit opt-in; for dev or vendors without trusted certs.                                               |
+| mTLS         | `mtls_ssl_context(...)` or `mtls_ssl_context_from_pem(...)` | Hostname-verifying + `CERT_REQUIRED` + `load_cert_chain`; temp key material is zero-wiped before unlink. |
+
+#### 8.3.2 Secret handling
+
+* `Credentials` wraps all secrets in `SecretStr` → redacted in `repr()`/`str()`/JSON
+  dumps.
+* `_URL_SECRET_RE` redacts `token=`, `access_token=`, `apikey=`, `api_key=` in log
+  lines (session, proxy, and HTTP payloads).
+* `Credentials.fingerprint()` — SHA-256 over secret material, suitable as a pool key
+  without exposing the secrets.
+* mTLS PEM temp files are created in a `0o700` dir, written `0o600`, zero-wiped before
+  `rmtree`.
+* `exec_plugin_token_provider` propagates `KUBERNETES_EXEC_INFO` but never logs plugin
+  stdout.
+
+#### 8.3.3 Injection surfaces
+
+* Sentinels use `secrets.token_urlsafe(16)` — base64url chars are a strict subset of
+  shell-safe.
+* `shell_quote()` uses the portable `'\''` escape idiom for POSIX `sh`.
+* URL path templates in `TemplatedWssSchema` regex-escape static segments so
+  metacharacters can't break the parser.
+* `K8sExecSchema.build` rejects missing `namespace` / `host` with a clear `ValueError`
+  rather than producing a malformed URL.
+
+### 8.4 Logging & observability
+
+| Logger                | Purpose                                       | Suggested level |
+|-----------------------|-----------------------------------------------|-----------------|
+| `podwrangler`         | Library root                                  | WARNING in prod |
+| `podwrangler.<label>` | Per-session (auto-child via `LoggerAdapter`)  | INFO            |
+| `podwrangler.audit`   | Structured JSON audit from `JsonLineAuditLog` | INFO            |
+| `websockets`          | Underlying client                             | WARNING         |
+
+**Audit event shape** (`AuditEvent`):
+
+```json
+{
+  "session_id": "...",
+  "pod_label": "plainttyProvider/<ns>/<pod>",
+  "direction": "pod_to_client",
+  "channel": "STDOUT",
+  "size_bytes": 512,
+  "wall_ts": "2026-04-23T14:23:01.123+00:00"
+}
+```
+
+### 8.5 Configuration surface
+
+* **Constants** live in `core.constants`, `wire.constants`, `auth.constants`,
+  `providers.constants`, `session.constants`. Each layer's `__init__` re-exports them.
+* **Timeouts** are passed as `float` seconds; a `Timeout` alias (
+  `Annotated[float, Field(gt=0)]`) enforces positivity at validation boundaries.
+* **TLS verify mode** is a `VerifyMode = bool | str | ssl.SSLContext` alias.
+* **Feature flags** are dataclass fields on `ProxyConfig` / `StreamConfig` — no global
+  state.
+
+### 8.6 Testing strategy
+
+| Layer                       | Strategy                                                                                                          |
+|-----------------------------|-------------------------------------------------------------------------------------------------------------------|
+| `core`                      | Pure unit tests; property-based for `derive_service`, `parse_command_output`, `recv_until` sliding-window.        |
+| `wire`                      | Protocol-conformance tests via `isinstance(codec, FrameCodec)`; codec round-trip tests.                           |
+| `auth`                      | Subprocess fakes for `exec_plugin`; filesystem fixtures for kubeconfig; in-memory PEMs for mTLS.                  |
+| `providers`                 | Schema build/parse round-trip; `DialRequest` authenticator composition.                                           |
+| `session`                   | Queue-backed `StreamClient` / `ProxyClient` fakes against a stub WebSocket server; fault injection for reconnect. |
+| `registry` / `integrations` | Table-driven status-code tests; JSON payload golden files.                                                        |
 
 ---
 
-## 16. Design Decisions
+## 9. Architecture Decisions (ADRs)
 
-| Decision                                                | Rationale                                                                                                                                                                                                                                                                                 |
-|---------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **`ProviderSpec` as a structural Protocol**             | No inheritance required — third-party providers implement the interface without coupling to library internals. `@runtime_checkable` allows `isinstance` checks where needed.                                                                                                              |
-| **`PodIdentity` follows K8s conventions**               | The canonical data model is K8s-native (namespace, pod, container, cluster). Each provider maps its own schema to/from this standard, keeping core logic provider-agnostic.                                                                                                               |
-| **`cols` in `PodIdentity`**                             | Terminal width parsed from a PlainTTY URL is stored in `PodIdentity.cols` so that `build_wss_schema` can reproduce the exact same width without mutating provider state. The provider's `self.cols` remains the default for identities constructed without a URL.                         |
-| **`WssSchema.extra` for provider metadata**             | Provider-specific connection data (PlainTTY `service_id`, K8s `bearer_token`) lives in `extra` rather than polluting the generic schema. Consumers that need it can access it by knowing the concrete provider type.                                                                      |
-| **Bearer token in `Authorization` header**              | Kubernetes API servers expect Bearer tokens as HTTP headers, not URL query params. `PodSession._connect_locked` reads `schema.extra["bearer_token"]` and injects it via `additional_headers`.                                                                                             |
-| **Frozen Pydantic models**                              | Immutability prevents accidental mutation of shared config; Pydantic provides schema validation, serialisation, and IDE-friendly type inference out of the box.                                                                                                                           |
-| **Sentinel-based I/O**                                  | Plain-text PTY streams have no framing protocol. Unique random sentinels are the only reliable way to delimit command output and exit codes without modifying the remote shell.                                                                                                           |
-| **Single asyncio lock per session**                     | All state-mutating operations (`connect`, `close`, `run`) acquire `_lock`, preventing concurrent state corruption without requiring external synchronisation.                                                                                                                             |
-| **`run_many` acquires lock per command**                | The lock is re-acquired for each command rather than held for the entire batch. This allows concurrent `run()` or `close()` calls to interleave between commands, avoiding starvation on long batches. Callers that need atomicity across a sequence must manage their own external lock. |
-| **`_reconnect_count` incremented after failure**        | Incrementing after a failed `_connect_locked` call (not before) ensures the count accurately reflects actual network attempts, preventing the "max attempts" error from firing one attempt early.                                                                                         |
-| **Token redacted in logged URLs**                       | `_connect_locked` strips `?token=…` query parameters before passing the URL to the logger, preventing PlainTTY credentials from appearing in log files or proxy access logs.                                                                                                              |
-| **`WssSchema.__repr__` redacts `bearer_token`**         | The K8s Bearer token stored in `WssSchema.extra` is replaced with `***` in `repr` output, preventing accidental credential exposure when schemas are logged or printed.                                                                                                                   |
-| **`WssSchema.model_serializer` redacts `bearer_token`** | Pydantic's default `model_dump()` / `model_dump_json()` would expose the raw token. A `@model_serializer` override replaces `bearer_token` with `***` in all serialised output.                                                                                                           |
-| **`PodCommandError.exit_code` typed `int \| None`**     | `_parse_command_output` returns `None` when the exit-code line is missing or malformed. Typing the exception field as `int \| None` prevents a runtime type violation when `raise_on_error()` constructs the error.                                                                       |
-| **`_close_locked` resets `_reconnect_count`**           | Resetting the counter on explicit `close()` ensures that a subsequent `connect()` call (with `auto_reconnect=True`) always starts from zero, rather than inheriting a stale count from a previous reconnect sequence.                                                                     |
-| **`ws.send()` covered by `asyncio.timeout`**            | The `asyncio.timeout(timeout)` block in `_run_locked` wraps both `ws.send()` and `_recv_until`, so a stalled server cannot block the send path indefinitely.                                                                                                                              |
-| **`_namespace` reset on connect failure**               | On any exception in `_connect_locked`, `_namespace` is reset to `_namespace_override` (the caller-supplied value, or `None`). This prevents a stale detected namespace from being visible via `session.config` when the session is in `CLOSED` state.                                     |
-| **Registry does not own sessions**                      | Keeps the registry lightweight and stateless with respect to connection lifecycle. Callers manage session lifetimes explicitly.                                                                                                                                                           |
-| **`error` field excluded from serialisation**           | `BaseException` is not JSON-serialisable. Marking it `exclude=True` keeps `CommandResult.model_dump()` clean while still allowing callers to inspect the raw exception.                                                                                                                   |
-| **`StrEnum` for `ConnectionState`**                     | Values are usable directly as strings in log messages and `__repr__` without `.value` boilerplate, while still being type-safe enum members.                                                                                                                                              |
+Each ADR uses the Nygard template. Accepted unless marked otherwise.
+
+---
+
+### ADR-001 — Two orthogonal seams for provider variance
+
+* **Context**: Every vendor changes either the URL shape or the wire framing (usually
+  both). Subclassing `Provider` per vendor creates combinatorial explosion.
+* **Decision**: Factor provider differences into two `Protocol`s: `SchemaMapping` (URL ↔
+  identity) and `Transport` (framing + auth + shell-init). A `Provider` is a frozen
+  dataclass composing them.
+* **Consequences**: Adding a new vendor is a function call (
+  `proxy_provider(name=..., host=..., path_template=...)`) and does not require
+  inheritance. Shared tests apply to all providers.
+* **Alternatives considered**: ABCs with template methods (rejected — rigid); plugin
+  entry points (rejected — overkill for this scope).
+
+---
+
+### ADR-002 — `Credentials` is not part of the URL
+
+* **Context**: Query-token URLs (`?token=...`) are convenient but appear in logs,
+  proxies, and stored registry rows.
+* **Decision**: `Credentials` is a separate value object; URLs are produced at dial time
+  from `(identity, credentials)` and discarded. Logs redact `token=`-style parameters
+  before emission.
+* **Consequences**: A registered pod's stored representation is token-free; rotating a
+  token is a `Credentials` swap, not a re-registration.
+* **Alternatives**: Carrying tokens in `PodIdentity` (rejected — conflates identity with
+  secrets).
+
+---
+
+### ADR-003 — `Channel` is an `IntEnum` aligned with K8s wire bytes
+
+* **Context**: Kubernetes' `v4.channel.k8s.io` prefixes each binary frame with a single
+  channel byte (0=stdin, 1=stdout, 2=stderr, 3=error, 4=resize).
+* **Decision**: `wire.types.Channel` is an `IntEnum` whose values equal those wire
+  bytes. `K8sChannelCodec` writes `bytes([int(channel)]) + payload`.
+* **Consequences**: Zero-cost translation between enum and wire byte; codec round-trips
+  are obvious.
+* **Alternatives**: Opaque enum with a lookup map (rejected — unnecessary indirection).
+
+---
+
+### ADR-004 — All secrets carried in `SecretStr`
+
+* **Context**: Accidental `print(creds)` or `logger.info(creds)` must never leak tokens.
+* **Decision**: Every secret field on `Credentials` is `SecretStr | None`. Public PEM
+  material (`client_cert`, `ca_cert`) stays plain `str`. Pydantic's redacting `repr`
+  handles the rest.
+* **Consequences**: Helpers must call `.get_secret_value()` at the single point of use (
+  authenticator, plugin subprocess). `Credentials.fingerprint()` provides a hashable
+  identity without exposure.
+
+---
+
+### ADR-005 — Two-phase sentinel dance for PTY readiness
+
+* **Context**: Raw PTY shells echo input until `stty -echo` lands. A single sentinel
+  `echo __READY__` appears twice (echoed input + actual output), causing false
+  positives.
+* **Decision**: Issue sentinel **A** after `stty -echo; PS1=''`; wait for A to confirm
+  echo-off; then issue sentinel **B** and wait. Only B's arrival proves the shell is
+  quiet and ready.
+* **Consequences**: Adds one extra round-trip at connect time (~tens of ms) in exchange
+  for determinism. Implemented in both `PTYShellInit` (text) and `K8sShellInit` (
+  binary).
+
+---
+
+### ADR-006 — Rolling-tail sentinel match, not full-buffer `in`
+
+* **Context**: Naïve "while `sentinel not in accumulated`" scans the whole growing
+  buffer every frame — O(n²).
+* **Decision**: Maintain a tail of `sentinel_len × 2` chars/bytes and run `in` only on
+  the tail. Full buffer is still accumulated (we need it for `parse_command_output`) but
+  only the tail is scanned.
+* **Consequences**: Total time drops to O(n) in the response size. Hard cap (
+  `RECV_MAX_CHARS × 4` bytes) prevents unbounded memory on misbehaving pods.
+
+---
+
+### ADR-007 — Per-event-loop locks in `exec_plugin_token_provider`
+
+* **Context**: Test suites recreate the event loop; locks bound to a dead loop break.
+  CPython 3.10+ removed the internal `Lock._loop` attribute.
+* **Decision**: Key locks in a
+  `WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]`. The loop object is
+  weak-referenceable; entries are GC'd with the loop.
+* **Consequences**: Works across loop restarts without explicit cleanup hooks. Costs one
+  weakref per active loop — negligible.
+* **Alternatives**: Key by `id(loop)` in a plain dict (rejected — ID reuse hazard +
+  manual cleanup).
+
+---
+
+### ADR-008 — `StreamSession` uses 3 pumps + bounded queue
+
+* **Context**: Browser terminals must read pod output as fast as possible without
+  starving pod-stdin writes.
+* **Decision**: Three concurrent tasks — pod_reader → bounded queue → client_writer;
+  client_reader → pod. Backpressure comes for free from the bounded queue.
+* **Consequences**: A slow client naturally rate-limits the pod reader; memory is
+  bounded by `queue_maxsize × max_frame_bytes`. Heartbeat is a fourth optional task.
+
+---
+
+### ADR-009 — `ProxySession` is bytes-exact; resize interception is opt-in
+
+* **Context**: Some users want pure passthrough for replay/debugging; others want "
+  browser xterm.js just works" with JSON resize events.
+* **Decision**: `ProxyConfig.intercept_resize` defaults to `True` (browser-friendly) but
+  can be disabled for byte-exact proxies.
+* **Consequences**: Pure-passthrough mode requires one explicit config flag; default
+  preserves the ergonomic "terminal works out of the box" experience.
+
+---
+
+### ADR-010 — `insecure` defaults to `False` everywhere
+
+* **Context**: Prior revisions defaulted `ProxyConfig.insecure=True` for developer
+  convenience — a silent security regression in production.
+* **Decision**: Every TLS-touching dataclass defaults to secure verification. Opting out
+  requires an explicit keyword argument, which shows up in code review.
+* **Consequences**: First-time users may see cert-verification failures against
+  self-signed dev clusters; the fix (`insecure=True`) is documented and visible.
+
+---
+
+### ADR-011 — Exception → HTTP status is a pure function of the exception hierarchy
+
+* **Context**: Every route otherwise re-implements the same mapping slightly
+  differently.
+* **Decision**: `integrations.http.status` exports `http_status_for(exc) -> HTTPStatus`
+  and `error_payload(exc) -> dict`. No FastAPI import. Hierarchy walk in a tuple —
+  subclass entries precede ancestors.
+* **Consequences**: One exception handler per framework, wired once. Adding a new
+  exception = one entry in the tuple.
+
+---
+
+### ADR-012 — Pool uses refcount + idle-TTL + LRU eviction
+
+* **Context**: Reopening a WebSocket per command is expensive (TLS handshake + shell
+  init). A long-running service wants to share sessions but bound the total.
+* **Decision**: `PodSessionManager` keyed by `(provider.name, identity.label)` by
+  default. Refcount increments on acquire, decrements on release. When `refcount==0` and
+  `idle_ttl > 0` the session lingers until the reaper evicts it. When full, the LRU idle
+  session is evicted.
+* **Consequences**: Bounded resources (`max_sessions`), predictable latency under bursty
+  load, no surprise disconnects mid-use.
+
+---
+
+### ADR-013 — `AuditEvent` lives in `session.types`, not `session.stream`
+
+* **Context**: An earlier revision placed `AuditEvent` in `stream.py`, causing
+  `types.py` to import `stream.py` **and** `stream.py` to import `types.py` — a circular
+  import that only worked by accident of module load order.
+* **Decision**: Move `AuditEvent` into `session.types` alongside `AuditLog`. `stream.py`
+  and `proxy.py` both import from `types.py`.
+* **Consequences**: Circular import eliminated; `AuditEvent` is now correctly a
+  type-layer concept.
+
+---
+
+## 10. Quality Requirements
+
+### 10.1 Quality tree (ISO/IEC 25010)
+
+```
+Quality
+├── Functional suitability
+│   └── Every provider supports: connect, run, run_many, attach, send_stdin, resize, close
+├── Reliability
+│   ├── Auto-reconnect with bounded attempts + exponential backoff + jitter
+│   ├── Teardown-on-error — no leaked sockets / tasks
+│   └── Idempotent close() and connect()
+├── Performance efficiency
+│   ├── O(n) sentinel detection (§ADR-006)
+│   ├── Backpressure via bounded queue (§ADR-008)
+│   └── Session sharing via pool (§ADR-012)
+├── Security
+│   ├── SecretStr for every secret field
+│   ├── insecure=False everywhere by default (§ADR-010)
+│   ├── URL redaction in logs and HTTP error bodies
+│   └── mTLS key material zero-wiped before unlink
+├── Maintainability
+│   ├── Strict layer topology (§5.1)
+│   ├── No circular imports (§ADR-013)
+│   ├── Protocols for every seam — structural typing, testable
+│   └── One ADR per non-obvious decision
+├── Portability
+│   ├── Pure Python, py313+, no C extensions
+│   └── POSIX assumed for StdioStreamClient (documented)
+└── Testability
+    ├── Pure core, no I/O
+    └── Queue-backed fakes for every Client/AuditLog protocol
+```
+
+### 10.2 Quality scenarios
+
+| ID | Scenario                                         | Response / measure                                                                                                 |
+|----|--------------------------------------------------|--------------------------------------------------------------------------------------------------------------------|
+| Q1 | A pod restarts mid-`run()`.                      | `PodConnectionError` raised; socket torn down; with `auto_reconnect=True`, next `run()` re-dials and succeeds.     |
+| Q2 | Rotated service-account token (kubelet refresh). | `kubeconfig_token_provider` re-reads `tokenFile` on every dial; no restart.                                        |
+| Q3 | 10 MiB command output.                           | Allowed (cap = `RECV_MAX_CHARS = 10 MiB`). 11 MiB raises `PodConnectionError` with a clear cap message.            |
+| Q4 | 129 concurrent sessions on a 128-slot pool.      | Oldest idle session is LRU-evicted; if none idle, `RuntimeError("PodSessionManager full")`.                        |
+| Q5 | Browser closes mid-stream.                       | `StreamSession._pump_client_to_pod` observes `recv() == None`, cancels siblings, closes socket; audit log flushed. |
+| Q6 | Exec-plugin hangs.                               | `timeout` guards `wait_for(proc.communicate())`; terminate → kill → `PodConfigValidationError`.                    |
+| Q7 | Auth token stolen from logs.                     | Mitigated: `_URL_SECRET_RE` redacts before logging; `SecretStr` handles `repr`.                                    |
+| Q8 | HTTP handler wants per-error status codes.       | `http_status_for(exc)` returns the right `HTTPStatus`; `error_payload(exc)` returns JSON-ready dict.               |
+
+---
+
+## 11. Risks & Technical Debt
+
+| #  | Item                                                                       | Risk                                          | Mitigation / TODO                                                       |
+|----|----------------------------------------------------------------------------|-----------------------------------------------|-------------------------------------------------------------------------|
+| R1 | `PodCommandError → 500` is debatable for API semantics                     | Misleading server-error signal                | Document; offer `map_command_error_to_422=True` opt-in (future ADR).    |
+| R2 | `derive_service` cannot distinguish `postgres-0-abc` from a Deployment pod | Occasional wrong `service` attribute          | Acceptable; user can override `PodIdentity.service` explicitly.         |
+| R3 | `RestDiscovery` drops pods without `service_id`                            | Silent data loss                              | Logged at WARNING; caller can override by supplying identity directly.  |
+| R4 | `send_stdin`/`attach` not serialised against `run()`                       | Interleaving on the same session              | Documented loudly; `StreamSession` enforces exclusivity for its usage.  |
+| R5 | `ANSI_ESCAPE_RE` is permissive                                             | May strip non-ANSI bytes that happen to match | In practice benign; `clean_text` is only applied to PTY output.         |
+| R6 | `K8sShellInit` assumes POSIX shell on the remote container                 | Fails on Windows containers / non-sh images   | Documented; `shell_cmd` tuple is user-configurable on `K8sExecSchema`.  |
+| R7 | Pool key collision when `identity.namespace is None`                       | Two unresolved pods share a session           | Resolve namespace at registration time; document.                       |
+| R8 | Event-hook exceptions are swallowed with a warning                         | Silent user-code bugs                         | By design — prevent hook errors from tearing down sessions. Documented. |
+
+**Known debt**
+
+* Demo file `p8.py` has a duplicated `dataclass` import and a monkeypatched `send_raw`;
+  flagged for cleanup.
+* `StreamConfig` repeats values also present in `session.constants` — now resolved by
+  importing the constants, but any future additions must follow suit.
+
+---
+
+## 12. Glossary
+
+| Term                   | Definition                                                                                               |
+|------------------------|----------------------------------------------------------------------------------------------------------|
+| **Alias**              | String key in `PodRegistry` pointing at a `PodEntry`.                                                    |
+| **Audit event**        | One forwarded frame's metadata (direction, channel, size, wall timestamp).                               |
+| **Authenticator**      | Strategy that mutates a `DialRequest` with credentials at dial time.                                     |
+| **Banner drain**       | Post-connect phase where initial shell greeting is read and discarded until the socket goes idle.        |
+| **Channel**            | K8s wire byte identifying which logical stream a payload belongs to (stdin/stdout/stderr/error/resize).  |
+| **CommandResult**      | Immutable result of `PodSession.run`: command, output, exit_code, pod_label, optional error.             |
+| **Credentials**        | Provider-agnostic auth material value object (`bearer_token`, `query_token`, mTLS PEM, custom headers).  |
+| **Dial**               | The act of opening a WebSocket connection, including handshake, subprotocols, and auth header injection. |
+| **DialRequest**        | Mutable carrier passed to `Authenticator.apply`; holds URL, headers, subprotocols, verify mode.          |
+| **Discovery**          | Optional seam that enumerates pods reachable through a provider.                                         |
+| **Entry**              | Pool's internal book-keeping record: session + refcount + timestamps.                                    |
+| **Exec plugin**        | External credential helper invoked per the `client.authentication.k8s.io/v1` contract.                   |
+| **Framework protocol** | `Protocol` in the structural-typing (PEP 544) sense.                                                     |
+| **Idle TTL**           | Seconds an unreferenced pool entry survives before the reaper evicts it.                                 |
+| **K8s exec**           | `POST /api/v1/namespaces/{ns}/pods/{pod}/exec` upgraded to WebSocket with `v4.channel.k8s.io`.           |
+| **LRU victim**         | Idle pool entry with the oldest `last_released_at`, selected when the pool is full.                      |
+| **mTLS**               | Mutual TLS — both client and server present certificates.                                                |
+| **PodIdentity**        | Provider-agnostic value object: pod_name, namespace, service, deployment, container, cluster.            |
+| **Provider**           | Frozen composition of `SchemaMapping` + `Transport` + `Discovery`.                                       |
+| **ProxySession**       | Transparent WebSocket passthrough — preserves raw opcodes; no codec.                                     |
+| **Raw PTY**            | Plain-text WebSocket stream (no channel prefix); used by PlainTTY vendors.                               |
+| **Reaper**             | Background task that evicts pool entries idle longer than `idle_ttl`.                                    |
+| **SchemaMapping**      | Pure function pair `build(identity, creds) → url` / `parse(url) → (identity, creds)`.                    |
+| **Seam**               | A stable boundary where provider variation is expressed.                                                 |
+| **Sentinel**           | Unique base64url-safe marker token embedded in a shell command to delimit output and exit code.          |
+| **ShellInit**          | Strategy that brings the remote shell to a known-ready state after socket open.                          |
+| **StreamSession**      | Bidirectional bridge between a client and a live `PodSession`; uses codec + audit.                       |
+| **TokenProvider**      | Async callable returning a fresh `SecretStr` bearer token on every call.                                 |
+| **Transport**          | Composition of `FrameCodec` + `Authenticator` + `ShellInit` + `NamespaceDetector`.                       |
+| **v4.channel.k8s.io**  | The K8s WebSocket sub-protocol that prefixes every binary frame with a channel byte.                     |
+
+---
+
+## Appendix A — Public surface inventory
+
+| Package                         | Public names                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+|---------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `podwrangler.core`              | `ANSI_ESCAPE_RE`, `BANNER_IDLE_TIMEOUT`, `DEFAULT_COMMAND_TIMEOUT`, `DEFAULT_CONNECT_TIMEOUT`, `DEFAULT_TERMINAL_COLS`, `DEFAULT_TERMINAL_ROWS`, `K8S_NAMESPACE_FILE`, `MAX_RECONNECT_ATTEMPTS`, `RECONNECT_BACKOFF_BASE`, `RECONNECT_BACKOFF_CAP`, `RECV_MAX_CHARS`, `RECV_MAX_FRAME_CHARS`, `CommandResult`, `Credentials`, `PodIdentity`, `derive_service`, `ConnectionState`, `NamespaceDetectionError`, `PodAuthenticationError`, `PodClientError`, `PodCommandError`, `PodCommandTimeoutError`, `PodConfigValidationError`, `PodConnectionError`, `PodNotConnectedError`, `PodNotFoundError`, `PodURLParseError`, `NonEmptyStr`, `Port`, `PositiveInt`, `Timeout`                                                  |
+| `podwrangler.wire`              | `SENTINEL_TAIL_MULTIPLIER`, `WIRE_MAX_ACCUMULATION_BYTES`, `Channel`, `FrameCodec`, `K8sChannelCodec`, `RawPTYCodec`, `StrippedBinaryCodec`, `clean_text`, `drain_idle`, `make_sentinels`, `parse_command_output`, `recv_frame`, `recv_until`, `shell_quote`, `strip_ansi`                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `podwrangler.auth`              | `DEFAULT_PLUGIN_TIMEOUT`, `EXP_SKEW_SECONDS`, `TokenProvider`, `exec_plugin_token_provider`, `kubeconfig_token_provider`, `mtls_ssl_context`, `mtls_ssl_context_from_pem`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `podwrangler.providers`         | `Credentials`, `PodIdentity`, `derive_service`, `Channel`, `FrameCodec`, `K8sChannelCodec`, `RawPTYCodec`, `StrippedBinaryCodec`, `K8sExecSchema`, `SchemaMapping`, `TemplatedWssSchema`, `Authenticator`, `NamespaceDetector`, `ShellInit`, `Transport`, `BaseTransport`, `BearerHeaderAuth`, `CustomHeadersAuth`, `DialRequest`, `DownwardAPIFileNamespaceDetector`, `IdentityNamespaceDetector`, `K8S_EXEC_SUBPROTOCOL`, `K8sShellInit`, `NoAuth`, `NoShellInit`, `PTYShellInit`, `QueryTokenAuth`, `VerifyMode`, `build_k8s_transport`, `build_raw_pty_transport`, `Discovery`, `K8sApiDiscovery`, `NullDiscovery`, `RestDiscovery`, `Provider`, `ProxyOptions`, `kubeconfig_provider`, `plaintty`, `proxy_provider` |
+| `podwrangler.session`           | `PodSession`, `PodSessionManager`, `default_key_for`, `JsonLineAuditLog`, `NullAuditLog`, `QueueStreamClient`, `StdioStreamClient`, `StreamConfig`, `StreamSession`, `StreamStats`, `stream_pod_output`, `ProxyConfig`, `ProxySession`, `ProxyStats`, `QueueProxyClient`, `proxy_connect`, `AuditEvent`, `AuditLog`, `Direction`, `HookCommand`, `HookConnect`, `HookInt`, `KeyFn`, `ProxyClient`, `SessionFactory`, `SessionKey`, `StreamClient`                                                                                                                                                                                                                                                                        |
+| `podwrangler.registry`          | `PodEntry`, `PodRegistry`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `podwrangler.integrations.http` | `MAX_ATTR_LEN`, `MAX_LIST_LEN`, `PAYLOAD_ATTRS`, `URL_SECRET_RE`, `error_payload`, `http_status_for`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+
+---
+
+## Appendix B — Reading guide for new contributors
+
+1. **Start with `core/`** — every symbol here is used everywhere.
+2. **Read `wire/codec.py`** — the `FrameCodec` protocol is the smallest seam.
+3. **Read `providers/schema.py` + `providers/transport.py`** — composes everything
+   above.
+4. **Read `providers/factory.py`** — see how `Provider` crystallises the seams into a
+   named vendor.
+5. **Read `session/session.py`** — everything interesting about the exec lifecycle.
+6. **Read `session/stream.py` + `session/proxy.py`** — two distinct models of "
+   forwarding".
+7. **Read `integrations/http/status.py`** — understand how the exception hierarchy
+   surfaces to the web.
+
+Everything else is plumbing.
+
