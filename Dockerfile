@@ -20,8 +20,8 @@ LABEL org.opencontainers.image.title="PodWrangler API" \
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PODWRANGLER_API_HOST=0.0.0.0 \
-    PODWRANGLER_API_PORT=8000
+    PODWRANGLER_HOST=0.0.0.0 \
+    PODWRANGLER_PORT=8080
 
 WORKDIR /app
 
@@ -41,14 +41,14 @@ RUN addgroup --system podwrangler && \
 USER podwrangler
 
 # SQLite database lives in /data (mount a volume here for persistence)
-ENV PODWRANGLER_DATABASE_URL=sqlite+aiosqlite:////data/pods.db
+ENV PODWRANGLER_DATABASE_URL=sqlite+aiosqlite:////data/podwrangler.db
 
-EXPOSE 8000
+EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8080/health/live')"
 
-CMD ["python", "-m", "uvicorn", "api.app:create_app", "--factory", \
+CMD ["python", "-m", "uvicorn", "api.main:app", \
      "--host", "0.0.0.0", \
-     "--port", "8000", \
+     "--port", "8080", \
      "--workers", "1"]

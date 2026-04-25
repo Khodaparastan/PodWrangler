@@ -13,13 +13,14 @@ WorkingDirectory=/opt/podwrangler
 # Load environment overrides from this file (create it to set secrets)
 EnvironmentFile=-/etc/podwrangler/env
 
-Environment=PODWRANGLER_API_HOST=127.0.0.1
-Environment=PODWRANGLER_API_PORT=8000
-Environment=PODWRANGLER_DATABASE_URL=sqlite+aiosqlite:////var/lib/podwrangler/pods.db
+Environment=PODWRANGLER_HOST=127.0.0.1
+Environment=PODWRANGLER_PORT=8080
+Environment=PODWRANGLER_DATABASE_URL=sqlite+aiosqlite:////var/lib/podwrangler/podwrangler.db
+Environment=PYTHONPATH=/opt/podwrangler/src
 
 ExecStart=/opt/podwrangler/.venv/bin/uvicorn api.main:app \
-    --host ${PODWRANGLER_API_HOST} \
-    --port ${PODWRANGLER_API_PORT} \
+    --host ${PODWRANGLER_HOST} \
+    --port ${PODWRANGLER_PORT} \
     --workers 1
 
 Restart=on-failure

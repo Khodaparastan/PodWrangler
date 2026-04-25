@@ -10,16 +10,16 @@ services:
     container_name: podwrangler-api
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "8080:8080"
     volumes:
       - podwrangler_data:/data
     environment:
-      PODWRANGLER_DATABASE_URL: "sqlite+aiosqlite:////data/pods.db"
-      PODWRANGLER_API_HOST: "0.0.0.0"
-      PODWRANGLER_API_PORT: "8000"
+      PODWRANGLER_DATABASE_URL: "sqlite+aiosqlite:////data/podwrangler.db"
+      PODWRANGLER_HOST: "0.0.0.0"
+      PODWRANGLER_PORT: "8080"
     healthcheck:
-      test: ["CMD", "python", "-c",
-             "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      test: [ "CMD", "python", "-c",
+              "import urllib.request; urllib.request.urlopen('http://localhost:8080/health/live')" ]
       interval: 30s
       timeout: 5s
       retries: 3
