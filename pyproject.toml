@@ -2,13 +2,10 @@
 name = "podwrangler"
 version = "0.1.0"
 description = "Pod registry, REST API, and CLI for managing pods across various providers"
-authors = [
-    {name = "khodaparastan", email = "mohammad@khodaparastan.com"}
-]
 readme = "README.md"
-license = {text = "MIT"}
 requires-python = ">=3.13"
-keywords = ["pod", "kubernetes", "runpod", "cli", "api"]
+authors = [{ name = "khodaparastan", email = "mohammad@khodaparastan.com" }]
+keywords = ["api", "cli", "kubernetes", "pod", "runpod"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -19,17 +16,19 @@ classifiers = [
     "Topic :: System :: Systems Administration",
 ]
 dependencies = [
-    "websockets>=16.0,<17.0",
-    "pydantic>=2.10,<3.0",
-    "fastapi>=0.115.0,<1.0.0",
-    "sqlmodel>=0.0.38,<1.0.0",
     "aiosqlite>=0.20.0",
     "asyncpg>=0.29.0",
-    "uvicorn[standard]>=0.30.0",
-    "pydantic-settings>=2.0.0,<3.0.0",
-    "typer>=0.12.0",
+    "cryptography (>=46.0.7,<47.0.0)",
+    "fastapi>=0.115.0,<1.0.0",
+    "greenlet (>=3.4.0,<4.0.0)",
     "httpx>=0.27.0",
+    "pydantic>=2.10,<3.0",
+    "pydantic-settings>=2.0.0,<3.0.0",
     "rich>=13.0.0",
+    "sqlmodel>=0.0.38,<1.0.0",
+    "typer>=0.12.0",
+    "uvicorn[standard]>=0.30.0",
+    "websockets>=16.0,<17.0",
 ]
 
 [project.optional-dependencies]
@@ -42,49 +41,143 @@ dev = [
 ]
 
 [project.urls]
+"Bug Tracker" = "https://github.com/khodaparastan/podwrangler/issues"
+Documentation = "https://github.com/khodaparastan/podwrangler/tree/main/docs"
 Homepage = "https://github.com/khodaparastan/podwrangler"
 Repository = "https://github.com/khodaparastan/podwrangler"
-Documentation = "https://github.com/khodaparastan/podwrangler/tree/main/docs"
-"Bug Tracker" = "https://github.com/khodaparastan/podwrangler/issues"
 
 [project.scripts]
 podwrangler = "cli.main:run"
+pw = "cli.main:run"
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
 
-[tool.poetry]
-packages = [
-    {include = "podwrangler", from = "src"},
-    {include = "api",         from = "src"},
-    {include = "cli",         from = "src"},
-]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 
-[tool.ruff]
-src = ["src"]
-line-length = 100
-target-version = "py313"
-
-[tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
-ignore = ["E501"]
-
-[tool.mypy]
-python_version = "3.13"
-mypy_path = "src"
-strict = true
-ignore_missing_imports = true
-
 [dependency-groups]
 dev = [
-    "ruff>=0.4.0",
     "mypy>=1.10.0",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
     "pytest-cov>=5.0.0",
+    "ruff>=0.4.0",
 ]
+
+[tool.poetry]
+version = "1.2.2"
+packages = [
+    { include = "podwrangler", from = "src" },
+    { include = "api", from = "src" },
+    { include = "cli", from = "src" },
+]
+
+[tool.ruff]
+preview = true
+fix = true
+show-fixes = true
+src = ["src"]
+exclude = [".venv", "tests", "venv"]
+target-version = "py313"
+line-length = 88
+
+[tool.ruff.lint]
+select = [
+    "A",
+    "C4",
+    "COM",
+    "DTZ",
+    "E",
+    "ERA",
+    "EXE",
+    "FLY",
+    "FURB",
+    "I",
+    "ICN",
+    "ISC",
+    "LOG",
+    "PERF",
+    "PIE",
+    "PL",
+    "PT",
+    "RET",
+    "RSE",
+    "S",
+    "SIM",
+    "SLOT",
+    "T100",
+    "T10",
+    "T20",
+    "UP",
+    "W",
+    "PYI006",
+    "PYI062",
+    "PYI063",
+    "PYI066",
+    "YTT",
+]
+ignore = [
+    "COM812", # Trailing comma conflicts with `ruff format`
+    "E501",
+    # Documentation rules we're ignoring:
+    "D107", # Missing docstring in __init__
+    "S101", # Use of assert detected
+    "G004", # Logging statement uses f-string
+    "ISC001", # Implicit string concatenation conflicts with `ruff format`
+    "ISC003", # Explicit string concatenation preferred over implicit
+    "A002",
+    "N802",
+    "PLR09", # Too many statements/branches/etc. (we have our own complexity rules)
+    "TRY301",
+    "G201",
+    "PLW0603",
+    "TRY400",
+    "TRY401",
+    "N811",
+    "S311",
+    "N801",
+    "TRY003", # Long exception messages
+    "TRY300", # Consider moving this statement to an `else` block
+]
+explicit-preview-rules = true
+extend-fixable = ["ALL"]
+
+[tool.ruff.format]
+docstring-code-format = true
+docstring-code-line-length = "dynamic"
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.pylint]
+max-nested-blocks = 15
+
+[tool.mypy]
+strict = true
+explicit_package_bases = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+disallow_any_generics = true
+no_implicit_reexport = true
+disallow_untyped_defs = true
+disallow_untyped_decorators = false
+ignore_missing_imports = true
+enable_error_code = ["possibly-undefined"]
+follow_imports = "normal"
+python_version = "3.13"
+warn_return_any = false
+warn_unused_configs = true
+
+[tool.basedpyright]
+include = ["src"]
+exclude = ["tests"]
+defineConstant = { DEBUG = true }
+reportMissingImports = "error"
+reportMissingTypeStubs = false
+reportImplicitStringConcatenation = false
+reportAny = false
+pythonVersion = "3.13"
+pythonPlatform = "Darwin"

@@ -6,7 +6,7 @@ metadata:
   labels:
     app: podwrangler-api
 spec:
-  replicas: 2
+  replicas: 1  # Use 1 for SQLite; increase when using PostgreSQL
   selector:
     matchLabels:
       app: podwrangler-api
@@ -24,7 +24,7 @@ spec:
           image: podwrangler:latest
           imagePullPolicy: IfNotPresent
           ports:
-            - containerPort: 8000
+            - containerPort: 8080
               name: http
           envFrom:
             - configMapRef:
@@ -41,15 +41,15 @@ spec:
               memory: "512Mi"
           livenessProbe:
             httpGet:
-              path: /health
-              port: 8000
+              path: /health/live
+              port: 8080
             initialDelaySeconds: 10
             periodSeconds: 30
             timeoutSeconds: 5
           readinessProbe:
             httpGet:
-              path: /health
-              port: 8000
+              path: /health/ready
+              port: 8080
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 3

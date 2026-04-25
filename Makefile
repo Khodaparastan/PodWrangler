@@ -1,11 +1,13 @@
 .DEFAULT_GOAL := help
-PYTHON        := .venv/bin/python
-PIP           := .venv/bin/pip
+ENVACT				:= $(shell zsh -c "poetry env activate")
+ENVDIR				:= $(shell zsh -c "dirname $(ENVACT) | tail -1")
+PYTHON        := $(ENVDIR)/python
+PIP           := $(ENVDIR)/pip
 POETRY        := poetry
-RUFF          := .venv/bin/ruff
-MYPY          := .venv/bin/mypy
-PYTEST        := .venv/bin/pytest
-UVICORN       := .venv/bin/uvicorn
+RUFF          := $(ENVDIR)/ruff
+MYPY          := $(ENVDIR)/mypy
+PYTEST        := $(ENVDIR)/pytest
+UVICORN       := $(ENVDIR)/uvicorn
 
 SRC_DIR       := src
 TEST_DIR      := tests
@@ -78,13 +80,13 @@ test-fast: ## Run tests, stop on first failure
 # ── Run ───────────────────────────────────────────────────────────────────────
 .PHONY: serve
 serve: ## Start the API server (SQLite, dev mode)
-	PYTHONPATH=$(SRC_DIR) $(UVICORN) api.app:create_app --factory \
-		--host 0.0.0.0 --port 8000 --reload
+	PYTHONPATH=$(SRC_DIR) $(UVICORN) api.main:app \
+		--host 0.0.0.0 --port 8080 --reload
 
 .PHONY: serve-prod
 serve-prod: ## Start the API server (production, no reload)
-	PYTHONPATH=$(SRC_DIR) $(UVICORN) api.app:create_app --factory \
-		--host 0.0.0.0 --port 8000 --workers 4
+	PYTHONPATH=$(SRC_DIR) $(UVICORN) api.main:app \
+		--host 0.0.0.0 --port 8080 --workers 4
 
 .PHONY: cli
 cli: ## Run the CLI (pass ARGS="pod list" etc.)
@@ -126,7 +128,10 @@ docker-down: ## Stop and remove Docker containers
 .PHONY: db-init
 db-init: ## Initialise the database (create tables)
 	PYTHONPATH=$(SRC_DIR) $(PYTHON) -c \
-		"import asyncio; from api.database import init_db; asyncio.run(init_db()); print('DB initialised')"
+		"import asyncio; from api.db.base import init_engine, Base; from api.db.models import *; \
+		from api.config import get_settings; e = init_engine(get_settings().database_url); \
+		async def _init(): async with e.begin() as c: await c.run_sync(Base.metadata.create_all); \
+		asyncio.run(_init()); print('DB initialised')"
 
 # ── Housekeeping ──────────────────────────────────────────────────────────────
 .PHONY: clean
